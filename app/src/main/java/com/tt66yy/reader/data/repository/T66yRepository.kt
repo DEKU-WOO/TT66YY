@@ -22,6 +22,7 @@ import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadResult
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.BtTorrentDownloader
+import com.tt66yy.reader.data.network.CaptchaFetchResult
 import com.tt66yy.reader.data.network.DomainManager
 import com.tt66yy.reader.data.network.LoginProbeResult
 import com.tt66yy.reader.data.network.LoginSubmitResult
@@ -286,7 +287,7 @@ class T66yRepository(
 
     suspend fun probeLoginPage(): LoginProbeResult = authClient.probeLoginPage()
 
-    suspend fun refreshLoginCaptcha(): Result<ByteArray> = authClient.refreshCaptcha()
+    suspend fun refreshLoginCaptcha(): CaptchaFetchResult = authClient.fetchCaptchaImage()
 
     suspend fun loginT66y(
         username: String,

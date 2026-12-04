@@ -461,16 +461,22 @@ class Stage2DebugViewModel(
                 answer = answer,
                 gdcode = gdcode,
             )
-            _uiState.update { state ->
-                state.copy(
-                    settingsSheet = state.settingsSheet.copy(
+            val currentSheet = _uiState.value.settingsSheet
+            val needCaptcha = if (res.success) false else (res.requireCaptcha || currentSheet.requireCaptcha)
+            val resolvedBytes = if (res.success) null else (res.captchaImageBytes ?: currentSheet.captchaBytes)
+            _uiState.update { s ->
+                s.copy(
+                    settingsSheet = s.settingsSheet.copy(
                         isLoggingIn = false,
                         loginFeedback = res.message,
-                        requireCaptcha = if (res.success) false else (res.requireCaptcha || state.settingsSheet.requireCaptcha),
-                        captchaBytes = if (res.success) null else (res.captchaImageBytes ?: state.settingsSheet.captchaBytes),
-                        requireSecurityQuestion = if (res.success) false else (res.requireSecurityQuestion || state.settingsSheet.requireSecurityQuestion),
+                        requireCaptcha = needCaptcha,
+                        captchaBytes = resolvedBytes,
+                        requireSecurityQuestion = if (res.success) false else (res.requireSecurityQuestion || s.settingsSheet.requireSecurityQuestion),
                     ),
                 )
+            }
+            if (needCaptcha && resolvedBytes == null) {
+                refreshLoginCaptcha()
             }
         }
     }
@@ -480,12 +486,13 @@ class Stage2DebugViewModel(
             _uiState.update {
                 it.copy(settingsSheet = it.settingsSheet.copy(isRefreshingCaptcha = true))
             }
-            val bytes = repository.refreshLoginCaptcha().getOrNull()
-            _uiState.update {
-                it.copy(
-                    settingsSheet = it.settingsSheet.copy(
+            val fetch = repository.refreshLoginCaptcha()
+            _uiState.update { state ->
+                state.copy(
+                    settingsSheet = state.settingsSheet.copy(
                         isRefreshingCaptcha = false,
-                        captchaBytes = bytes ?: it.settingsSheet.captchaBytes,
+                        captchaBytes = fetch.imageBytes ?: state.settingsSheet.captchaBytes,
+                        loginFeedback = fetch.diagnosticMessage ?: state.settingsSheet.loginFeedback,
                     ),
                 )
             }

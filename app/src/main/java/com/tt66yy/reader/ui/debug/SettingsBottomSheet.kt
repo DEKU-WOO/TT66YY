@@ -245,50 +245,71 @@ fun SettingsBottomSheet(
             }
 
             if (state.requireCaptcha) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FocusBringIntoViewTextField(
-                        value = captchaInput,
-                        onValueChange = { captchaInput = it },
-                        label = "图形验证码",
-                        singleLine = true,
-                        imeAction = ImeAction.Done,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val captchaBitmap = remember(state.captchaBytes) {
-                        state.captchaBytes?.let { bytes ->
-                            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-                        }
+                val captchaBitmap = remember(state.captchaBytes) {
+                    state.captchaBytes?.let { bytes ->
+                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
                     }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .size(width = 112.dp, height = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = !state.isRefreshingCaptcha) { onRefreshCaptcha() },
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (state.isRefreshingCaptcha) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else if (captchaBitmap != null) {
-                                Image(
-                                    bitmap = captchaBitmap,
-                                    contentDescription = "点击刷新验证码",
-                                    contentScale = ContentScale.FillBounds,
-                                    modifier = Modifier.matchParentSize(),
-                                )
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text("刷新", style = MaterialTheme.typography.labelSmall)
+                        FocusBringIntoViewTextField(
+                            value = captchaInput,
+                            onValueChange = { captchaInput = it },
+                            label = "图形验证码",
+                            singleLine = true,
+                            imeAction = ImeAction.Done,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .size(width = 120.dp, height = 44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !state.isRefreshingCaptcha) { onRefreshCaptcha() },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                when {
+                                    state.isRefreshingCaptcha -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                    }
+
+                                    captchaBitmap != null -> {
+                                        Image(
+                                            bitmap = captchaBitmap,
+                                            contentDescription = "点击刷新验证码",
+                                            contentScale = ContentScale.FillBounds,
+                                            modifier = Modifier.matchParentSize(),
+                                        )
+                                    }
+
+                                    else -> {
+                                        Text(
+                                            text = "点击重试",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
                                 }
                             }
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshCaptcha,
+                            enabled = !state.isRefreshingCaptcha,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.height(44.dp),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新验证码", modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text("刷新", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }

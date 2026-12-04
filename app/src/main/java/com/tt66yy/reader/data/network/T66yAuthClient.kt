@@ -1,12 +1,22 @@
 package com.tt66yy.reader.data.network
 
+import android.graphics.BitmapFactory
 import com.tt66yy.reader.data.local.SettingsPreferences
+import com.tt66yy.reader.data.parser.HtmlParseUtils
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import java.nio.charset.Charset
+
+data class CaptchaFetchResult(
+    val imageBytes: ByteArray? = null,
+    val imageUrl: String = "",
+    val diagnosticMessage: String? = null,
+)
 
 data class LoginProbeResult(
     val requireCaptcha: Boolean = false,
     val captchaImageBytes: ByteArray? = null,
+    val captchaDiagnostic: String? = null,
     val requireSecurityQuestion: Boolean = false,
     val securityQuestions: List<Pair<String, String>> = DEFAULT_SECURITY_QUESTIONS,
     val detectedCharset: String = "UTF-8",
@@ -38,10 +48,10 @@ data class LoginSubmitResult(
 
 /**
  * 原生草榴 PHPWind 登录客户端：
- * - 复用全局持久化 CookieJar 对应的 [T66yHttpClient]，登录成功后自动持久化 `winduser` 等登录 Cookie，
- *   全站镜像切换与单版块 `search.php` 搜索立即生效；
- * - 支持自动探测并拉取图形验证码（`ck.php`）与安全提问；
- * - 登录失败时提取 PHPWind 完整中文提示原文返回。
+ * - 复用全局持久化 CookieJar 对应的 [T66yHttpClient]，登录成功后自动持久化 `winduser` 等登录 Cookie；
+ * - 请求 `${baseUrl}/login.php`（带 `Referer: ${baseUrl}/index.php`）真实提取验证码 `<img>` URL，
+ *   并在需要验证码时自动拉取 + 用 [BitmapFactory.decodeByteArray] 校验有效图片；
+ * - 若验证码拉取或解码失败，返回 HTTP 状态码与 Content-Type 诊断信息便于排查。
  */
 class T66yAuthClient(
     private val httpClient: T66yHttpClient,
@@ -51,9 +61,15 @@ class T66yAuthClient(
     @Volatile
     private var lastLoginPageCharset: String = "UTF-8"
 
+    @Volatile
+    private var lastCaptchaTemplateUrl: String? = null
+
     suspend fun probeLoginPage(): LoginProbeResult {
-        val loginUrl = httpClient.buildUrl("login.php")
-        val fetch = httpClient.getHtml(loginUrl)
+        val baseUrl = httpClient.activeBaseUrl
+        val loginUrl = httpClient.buildUrl("login.php", baseUrl)
+        val indexReferer = httpClient.buildUrl("index.php", baseUrl)
+
+        val fetch = httpClient.getHtml(loginUrl, referer = indexReferer)
         if (!fetch.isSuccessful || fetch.html.isBlank()) {
             return LoginProbeResult(
                 errorMessage = "无法打开登录页：${fetch.diagnostics.errorMessage ?: "HTTP ${fetch.diagnostics.httpStatusCode}"}",
@@ -61,7 +77,13 @@ class T66yAuthClient(
         }
         lastLoginPageCharset = fetch.diagnostics.detectedCharset.ifBlank { "UTF-8" }
         val doc = Jsoup.parse(fetch.html)
+        val extractedCaptchaUrl = extractCaptchaImageUrl(doc, baseUrl)
+        if (!extractedCaptchaUrl.isNullOrBlank()) {
+            lastCaptchaTemplateUrl = extractedCaptchaUrl
+        }
+
         val hasGdcode = doc.selectFirst("input[name=gdcode]") != null ||
+            !extractedCaptchaUrl.isNullOrBlank() ||
             fetch.html.contains("ck.php", ignoreCase = true)
 
         val questionOptions = doc.select("select[name=question] option").mapNotNull { opt ->
@@ -70,20 +92,63 @@ class T66yAuthClient(
             if (value.isNotBlank() && label.isNotBlank()) value to label else null
         }.ifEmpty { LoginProbeResult.DEFAULT_SECURITY_QUESTIONS }
 
-        val captchaBytes = if (hasGdcode) fetchCaptchaBytes(loginUrl) else null
+        val captchaResult = if (hasGdcode) {
+            fetchCaptchaImage(explicitUrl = extractedCaptchaUrl)
+        } else {
+            null
+        }
+
         return LoginProbeResult(
             requireCaptcha = hasGdcode,
-            captchaImageBytes = captchaBytes,
+            captchaImageBytes = captchaResult?.imageBytes,
+            captchaDiagnostic = captchaResult?.diagnosticMessage,
             requireSecurityQuestion = false,
             securityQuestions = questionOptions,
             detectedCharset = lastLoginPageCharset,
         )
     }
 
-    suspend fun refreshCaptcha(): Result<ByteArray> {
-        val loginUrl = httpClient.buildUrl("login.php")
-        val ckUrl = httpClient.buildUrl("ck.php?nowtime=${System.currentTimeMillis()}")
-        return httpClient.getBytes(ckUrl, referer = loginUrl)
+    /**
+     * 拉取并校验图形验证码图片：
+     * - 复用与登录完全相同的 `htmlClient`（共享 `PersistentCookieJar`）；
+     * - 显式携带 `Referer: ${baseUrl}/login.php` 与 `Accept: image/...`；
+     * - 使用 [BitmapFactory.decodeByteArray] 验证有效图片，解码失败时返回 HTTP 状态码与 Content-Type。
+     */
+    suspend fun fetchCaptchaImage(explicitUrl: String? = null): CaptchaFetchResult {
+        val baseUrl = httpClient.activeBaseUrl
+        val loginReferer = httpClient.buildUrl("login.php", baseUrl)
+        val rawTemplate = explicitUrl?.takeIf { it.isNotBlank() }
+            ?: lastCaptchaTemplateUrl?.takeIf { it.isNotBlank() }
+            ?: httpClient.buildUrl("ck.php", baseUrl)
+
+        val targetUrl = appendTimestampParam(rawTemplate)
+        val res = httpClient.getBinaryWithMeta(targetUrl, referer = loginReferer)
+        if (!res.isSuccessful) {
+            return CaptchaFetchResult(
+                imageBytes = null,
+                imageUrl = targetUrl,
+                diagnosticMessage = "验证码加载失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "-" }}，${res.errorMessage ?: "请求异常"}）",
+            )
+        }
+
+        val decodedBitmap = runCatching {
+            BitmapFactory.decodeByteArray(res.bytes, 0, res.bytes.size)
+        }.getOrNull()
+
+        if (decodedBitmap == null) {
+            return CaptchaFetchResult(
+                imageBytes = null,
+                imageUrl = targetUrl,
+                diagnosticMessage = "验证码解码失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "unknown" }}，大小=${res.bytes.size}B）",
+            )
+        }
+        decodedBitmap.recycle()
+
+        return CaptchaFetchResult(
+            imageBytes = res.bytes,
+            imageUrl = targetUrl,
+            diagnosticMessage = null,
+        )
     }
 
     suspend fun login(
@@ -98,16 +163,21 @@ class T66yAuthClient(
             return LoginSubmitResult(success = false, message = "请输入账号和密码")
         }
 
-        val loginUrl = httpClient.buildUrl("login.php")
-        // 若尚未探测过编码，先轻探测一次以获取会话 Cookie 与页面编码
-        val probe = probeLoginPage()
-        if (probe.requireCaptcha && gdcode.isBlank()) {
-            return LoginSubmitResult(
-                success = false,
-                message = "站点要求输入图形验证码，请填写后重试",
-                requireCaptcha = true,
-                captchaImageBytes = probe.captchaImageBytes,
-            )
+        val baseUrl = httpClient.activeBaseUrl
+        val loginUrl = httpClient.buildUrl("login.php", baseUrl)
+
+        // 若未输入验证码，先探测 login.php 是否要求验证码并自动拉取首张验证码图
+        if (gdcode.isBlank()) {
+            val probe = probeLoginPage()
+            if (probe.requireCaptcha) {
+                val diagSuffix = probe.captchaDiagnostic?.let { "（$it）" }.orEmpty()
+                return LoginSubmitResult(
+                    success = false,
+                    message = "站点要求输入图形验证码，请填写后重试$diagSuffix",
+                    requireCaptcha = true,
+                    captchaImageBytes = probe.captchaImageBytes,
+                )
+            }
         }
 
         val formCharset = runCatching {
@@ -124,7 +194,7 @@ class T66yAuthClient(
             "cktime" to "31536000",
             "hideid" to "0",
             "forward" to "",
-            "jumpurl" to httpClient.buildUrl("index.php"),
+            "jumpurl" to httpClient.buildUrl("index.php", baseUrl),
             "step" to "2",
             "lgt" to "0",
             "submit" to "登錄",
@@ -162,21 +232,42 @@ class T66yAuthClient(
             )
         }
 
+        val responseDoc = Jsoup.parse(html)
+        val extractedFromResp = extractCaptchaImageUrl(responseDoc, baseUrl)
+        if (!extractedFromResp.isNullOrBlank()) {
+            lastCaptchaTemplateUrl = extractedFromResp
+        }
+
         val needCaptcha = notice.contains("驗證碼") ||
             notice.contains("验证码") ||
-            html.contains("ck.php", ignoreCase = true)
+            !extractedFromResp.isNullOrBlank() ||
+            html.contains("ck.php", ignoreCase = true) ||
+            html.contains("gdcode", ignoreCase = true)
+
         val needSecurityQuestion = notice.contains("安全問題") ||
             notice.contains("安全问题") ||
             notice.contains("安全提問") ||
             notice.contains("安全提问") ||
             notice.contains("答案")
-        val freshCaptcha = if (needCaptcha) fetchCaptchaBytes(loginUrl) else null
+
+        val freshCaptcha = if (needCaptcha) {
+            fetchCaptchaImage(explicitUrl = extractedFromResp)
+        } else {
+            null
+        }
+
+        val baseMsg = notice.ifBlank { "登录失败（HTTP ${result.diagnostics.httpStatusCode}），请检查账号密码或验证信息" }
+        val finalMsg = if (freshCaptcha?.diagnosticMessage != null) {
+            "$baseMsg | ${freshCaptcha.diagnosticMessage}"
+        } else {
+            baseMsg
+        }
 
         return LoginSubmitResult(
             success = false,
-            message = notice.ifBlank { "登录失败（HTTP ${result.diagnostics.httpStatusCode}），请检查账号密码或验证信息" },
+            message = finalMsg,
             requireCaptcha = needCaptcha,
-            captchaImageBytes = freshCaptcha,
+            captchaImageBytes = freshCaptcha?.imageBytes,
             requireSecurityQuestion = needSecurityQuestion,
         )
     }
@@ -185,9 +276,40 @@ class T66yAuthClient(
         cookieJar.clearSiteCookies()
     }
 
-    private suspend fun fetchCaptchaBytes(referer: String): ByteArray? {
-        val ckUrl = httpClient.buildUrl("ck.php?nowtime=${System.currentTimeMillis()}")
-        return httpClient.getBytes(ckUrl, referer = referer).getOrNull()
+    /**
+     * 使用 Jsoup 从登录页 HTML 中真实提取验证码 `<img>` URL：
+     * 1. 优先匹配 `src` 包含 `ck.php` / `code` / `captcha` / `seccode` 的 `<img>`；
+     * 2. 其次查找位于 `input[name=gdcode]` 同行/父容器附近的 `<img>`；
+     * 3. 自动补全为当前域名完整 URL。
+     */
+    private fun extractCaptchaImageUrl(doc: Document, baseUrl: String): String? {
+        val keywords = listOf("ck.php", "seccode", "captcha", "code")
+        for (img in doc.select("img[src]")) {
+            val rawSrc = img.attr("src").trim()
+            if (rawSrc.isBlank()) continue
+            val lower = rawSrc.lowercase()
+            if (keywords.any { lower.contains(it) }) {
+                HtmlParseUtils.resolveUrl(rawSrc, baseUrl)?.let { return it }
+            }
+        }
+
+        val gdInput = doc.selectFirst("input[name=gdcode]")
+        if (gdInput != null) {
+            val container = gdInput.closest("tr, div, p, td, form") ?: gdInput.parent()
+            val nearImg = container?.selectFirst("img[src]")
+            val rawSrc = nearImg?.attr("src")?.trim().orEmpty()
+            if (rawSrc.isNotBlank()) {
+                HtmlParseUtils.resolveUrl(rawSrc, baseUrl)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun appendTimestampParam(url: String): String {
+        val ts = System.currentTimeMillis()
+        val cleaned = url.replace(Regex("""([?&])(?:nowtime|t|_)=\d+"""), "$1").trimEnd('&', '?')
+        val sep = if (cleaned.contains('?')) "&" else "?"
+        return "${cleaned}${sep}nowtime=$ts"
     }
 
     private fun extractPhpWindNotice(html: String): String {

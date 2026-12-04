@@ -67,12 +67,21 @@ class T66yHttpClient(
         executeGetOnce(externalHtmlClient, url, referer = null)
     }
 
+    data class BinaryFetchResult(
+        val bytes: ByteArray,
+        val httpStatusCode: Int,
+        val contentType: String,
+        val isSuccessful: Boolean,
+        val errorMessage: String? = null,
+    )
+
     /**
-     * 使用同一站内会话客户端拉取二进制资源（如登录图形验证码图片）。
+     * 使用同一站内会话客户端拉取二进制资源（如登录图形验证码图片），
+     * 共享 PersistentCookieJar 并透传 HTTP 状态码与 Content-Type 方便排查。
      */
-    suspend fun getBytes(url: String, referer: String? = null): Result<ByteArray> =
+    suspend fun getBinaryWithMeta(url: String, referer: String? = null): BinaryFetchResult =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val builder = Request.Builder()
                     .url(url)
                     .get()
@@ -81,13 +90,38 @@ class T66yHttpClient(
                     builder.header("Referer", referer)
                 }
                 htmlClient.newCall(builder.build()).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        error("HTTP ${response.code} ${response.message}")
-                    }
-                    response.body.bytes()
+                    val bytes = response.body.bytes()
+                    val contentType = response.header("Content-Type").orEmpty()
+                    BinaryFetchResult(
+                        bytes = bytes,
+                        httpStatusCode = response.code,
+                        contentType = contentType,
+                        isSuccessful = response.isSuccessful,
+                        errorMessage = if (response.isSuccessful) null else "HTTP ${response.code} ${response.message}",
+                    )
                 }
+            } catch (e: Exception) {
+                BinaryFetchResult(
+                    bytes = ByteArray(0),
+                    httpStatusCode = 0,
+                    contentType = "",
+                    isSuccessful = false,
+                    errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "请求失败"}",
+                )
             }
         }
+
+    /**
+     * 使用同一站内会话客户端拉取二进制资源（如登录图形验证码图片）。
+     */
+    suspend fun getBytes(url: String, referer: String? = null): Result<ByteArray> {
+        val res = getBinaryWithMeta(url, referer)
+        return if (res.isSuccessful) {
+            Result.success(res.bytes)
+        } else {
+            Result.failure(IllegalStateException(res.errorMessage ?: "HTTP ${res.httpStatusCode}"))
+        }
+    }
 
     /**
      * 使用指定编码（如 GB18030 或 UTF-8）提交表单 POST 请求（用于 PHPWind 搜索与登录接口）。
