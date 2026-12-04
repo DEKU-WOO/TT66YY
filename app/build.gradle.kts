@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.tt66yy.reader"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.tt66yy.reader"

@@ -17,7 +17,13 @@
 
 1. **单模块架构**：严格保持干净标准的单模块 `:app` 纯 Android 原生工程。严禁引入 KMP / Compose Multiplatform、Miuix、Desktop、Rust、Benchmark 或 `build-logic` / `core` 多模块架构。
 2. **禁止本地构建与环境探测**：严禁在本地执行 `java`、`javac`、`gradle`、`./gradlew`、`adb` 或探测本地 JDK / Android SDK / Android Studio 路径。所有编译、静态检查与 APK 产出统一提交至 GitHub Actions 云端流水线验证。
-3. **MVVM + 清晰分层包结构**（位于 `app/src/main/java/com/tt66yy/reader/`）：
+3. **云端 CI 自动盯梢与自愈规范**：
+   - **云端 CI 盯梢闭环**：每次 `git push` 到 `main` 后，必须主动跟踪该次 GitHub Actions 运行结果，不得推完就结束。
+   - **省额度等待方式**：推送后等待 5 秒，执行 `gh run list --limit 1 --json databaseId,headSha,status` 获取刚触发的 `<run-id>`，随后**仅使用单条命令** `gh run watch <run-id> --exit-status` 阻塞等待结果（**严禁**写死循环反复查询消耗额度）。
+   - **自动排错上限（最多 3 次）**：若构建失败，立即执行 `gh run view <run-id> --log-failed` 查看失败日志，定位根因并修改代码、提交并重新推送，再次 `gh run watch` 验证；**最多自动修复重试 3 轮**。若 3 轮后仍失败，必须立即停止修改，整理清晰的核心报错原因汇报给用户共同决策。
+   - **依然严禁本地编译**：全过程严禁在本地调用 `java`、`gradle`、`./gradlew` 或探测本地 SDK。
+4. **工具链与 SDK 基线**：`JDK 21 (temurin)` / `Gradle 9.7.1` / `AGP 9.4.1` / `Kotlin 2.4.21` / `KSP 2.3.12`；`compileSdk = 37`（满足 `okhttp 5.5.1` 与 AGP 9.4.1 要求）、`targetSdk = 36`、`minSdk = 26`。
+5. **MVVM + 清晰分层包结构**（位于 `app/src/main/java/com/tt66yy/reader/`）：
    - `data/network`：OkHttp 客户端、镜像域名切换、Cookie/请求头与网络层封装
    - `data/parser`：Jsoup HTML 解析器（版块列表、帖子详情、图床链接、种子/磁力提取）
    - `data/local`：Room 数据库（历史、收藏、离线记录等）与 DataStore Preferences 配置持久化
