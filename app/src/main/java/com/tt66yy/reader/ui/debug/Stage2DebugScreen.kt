@@ -1090,7 +1090,9 @@ private fun ThreadDetailDebugView(
                         .fillMaxSize()
                         .navigationBarsPadding(),
                     contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(
+                        if (detail.detailMode == DetailMode.TEXT_READER) 6.dp else 10.dp,
+                    ),
                 ) {
                     // 通用元信息卡片（保留全量调试头）
                     item {
@@ -1133,7 +1135,7 @@ private fun ThreadDetailDebugView(
                         }
                     }
 
-                    // 文学/技术只看楼主正文（模态二：18.sp / 30.sp 舒适阅读 + 分段渲染支持无缝滚底续载）
+                    // 文学/技术只看楼主正文（模态二：16.sp / 21.sp 紧致舒适阅读 + 6.dp 段间距 + 分段渲染支持无缝滚底续载）
                     if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
                         item {
                             Text(
@@ -1145,12 +1147,12 @@ private fun ThreadDetailDebugView(
                         itemsIndexed(detail.paragraphs) { _, paragraph ->
                             Text(
                                 text = paragraph,
-                                fontSize = 18.sp,
-                                lineHeight = 30.sp,
+                                fontSize = 16.sp,
+                                lineHeight = 21.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    .padding(horizontal = 4.dp),
                             )
                         }
                         item {
