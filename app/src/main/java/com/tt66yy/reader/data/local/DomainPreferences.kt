@@ -34,6 +34,7 @@ class DomainPreferences(
         val DISCOVERED_MIRRORS = stringPreferencesKey("discovered_mirrors_json")
         val CUSTOM_DOMAINS = stringPreferencesKey("custom_domains_json")
         val LAST_MIRROR_REFRESH_AT = longPreferencesKey("last_mirror_refresh_at")
+        val CUSTOM_USER_AGENT = stringPreferencesKey("custom_user_agent")
     }
 
     /**
@@ -86,6 +87,20 @@ class DomainPreferences(
     }
 
     suspend fun getCurrentState(): DomainState = domainStateFlow.first()
+
+    val customUserAgentFlow: Flow<String> = context.domainDataStore.data.map { prefs ->
+        prefs[Keys.CUSTOM_USER_AGENT].orEmpty().trim()
+    }
+
+    suspend fun getCustomUserAgent(): String = customUserAgentFlow.first()
+
+    suspend fun setCustomUserAgent(rawUa: String): String {
+        val cleaned = rawUa.trim().replace("\r", "").replace("\n", "")
+        context.domainDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_USER_AGENT] = cleaned
+        }
+        return cleaned
+    }
 
     suspend fun setActiveBaseUrl(rawUrl: String): String {
         val normalized = normalizeBaseUrl(rawUrl) ?: DomainState.PERMANENT_BASE_URL

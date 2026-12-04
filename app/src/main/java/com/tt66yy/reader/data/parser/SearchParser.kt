@@ -58,17 +58,19 @@ class SearchParser(
             )
             httpClient.getHtml(pageUrl, referer = boardReferer)
         } else {
-            // 草榴当前全站采用 UTF-8 编码，默认使用 UTF-8 提交表单参数
+            // 草榴当前全站采用 UTF-8 编码，补全标准 PHPWind 搜索提交字段
             val formFields = linkedMapOf(
                 "step" to "2",
                 "keyword" to trimmedKeyword,
                 "method" to "OR",
                 "sch_area" to "0",
+                "s_type" to "forum",
                 "f_fid" to fid.toString(),
                 "fid" to fid.toString(),
                 "sch_time" to "all",
                 "orderway" to "postdate",
                 "asc" to "desc",
+                "submit" to "提 交",
             )
             val postResult = httpClient.postFormHtml(
                 url = searchUrl,

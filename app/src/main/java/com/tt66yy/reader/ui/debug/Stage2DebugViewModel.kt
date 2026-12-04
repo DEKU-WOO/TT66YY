@@ -19,6 +19,7 @@ import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.LoginProbeResult
+import com.tt66yy.reader.data.network.NetworkClientFactory
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +37,12 @@ enum class DebugSubMode(val label: String) {
 data class SettingsSheetUiState(
     // 第一段：草榴登录信息
     val authSession: AuthSessionState = AuthSessionState(),
+    val customUserAgent: String = "",
+    val effectiveUserAgent: String = NetworkClientFactory.DESKTOP_CHROME_UA,
     val isLoggingIn: Boolean = false,
+    val isVerifyingLogin: Boolean = false,
+    val loginVerified: Boolean? = null,
+    val verifiedStatusText: String? = null,
     val loginFeedback: String? = null,
     val requireSecurityQuestion: Boolean = false,
     val securityQuestions: List<Pair<String, String>> = LoginProbeResult.DEFAULT_SECURITY_QUESTIONS,
@@ -116,6 +122,18 @@ class Stage2DebugViewModel(
             repository.authSessionFlow.collect { session ->
                 _uiState.update { state ->
                     state.copy(settingsSheet = state.settingsSheet.copy(authSession = session))
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.customUserAgent.collect { ua ->
+                _uiState.update { state ->
+                    state.copy(
+                        settingsSheet = state.settingsSheet.copy(
+                            customUserAgent = ua,
+                            effectiveUserAgent = repository.effectiveUserAgent,
+                        ),
+                    )
                 }
             }
         }
@@ -506,6 +524,8 @@ class Stage2DebugViewModel(
                 it.copy(
                     settingsSheet = it.settingsSheet.copy(
                         loginFeedback = "已退出登录并清除持久化 Cookie",
+                        loginVerified = null,
+                        verifiedStatusText = null,
                         requireCaptcha = false,
                         captchaBytes = null,
                         requireSecurityQuestion = false,
@@ -515,7 +535,40 @@ class Stage2DebugViewModel(
         }
     }
 
-    fun importCookieLogin(rawCookie: String) {
+    fun verifyLoginStatus() {
+        viewModelScope.launch {
+            val currentSession = _uiState.value.settingsSheet.authSession
+            if (!currentSession.isLoggedIn && currentSession.activeCookieNames.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        settingsSheet = it.settingsSheet.copy(
+                            isVerifyingLogin = false,
+                            loginVerified = null,
+                            verifiedStatusText = null,
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(isVerifyingLogin = true))
+            }
+            val verify = repository.verifyLoginStatus()
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isVerifyingLogin = false,
+                        loginVerified = if (verify.networkError) null else verify.verified,
+                        verifiedStatusText = verify.message,
+                        loginFeedback = verify.message,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun importCookieLogin(rawCookie: String, customUserAgent: String) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -525,6 +578,7 @@ class Stage2DebugViewModel(
                     ),
                 )
             }
+            repository.setCustomUserAgent(customUserAgent)
             val res = repository.importCookieLogin(rawCookie)
             _uiState.update {
                 it.copy(
@@ -536,6 +590,37 @@ class Stage2DebugViewModel(
                         requireSecurityQuestion = if (res.success) false else it.settingsSheet.requireSecurityQuestion,
                     ),
                 )
+            }
+            if (res.success) {
+                verifyLoginStatus()
+            }
+        }
+    }
+
+    fun onWebViewLoginCaptured(rawCookie: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isLoggingIn = true,
+                        loginFeedback = "已捕获网页登录 Cookie，正在向服务端核验登录态…",
+                    ),
+                )
+            }
+            val res = repository.importCookieLogin(rawCookie)
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isLoggingIn = false,
+                        loginFeedback = res.message,
+                        requireCaptcha = false,
+                        captchaBytes = null,
+                        requireSecurityQuestion = false,
+                    ),
+                )
+            }
+            if (res.success) {
+                verifyLoginStatus()
             }
         }
     }

@@ -62,6 +62,13 @@ data class LoginSubmitResult(
     val requireSecurityQuestion: Boolean = false,
 )
 
+data class LoginVerifyResult(
+    val verified: Boolean,
+    val username: String = "",
+    val message: String,
+    val networkError: Boolean = false,
+)
+
 /**
  * 原生草榴 PHPWind 登录客户端：
  * - 复用全局持久化 CookieJar 对应的 [T66yHttpClient]，登录成功后自动持久化 `winduser` 等登录 Cookie；
@@ -322,6 +329,99 @@ class T66yAuthClient(
 
     suspend fun logout() {
         cookieJar.clearSiteCookies()
+    }
+
+    /**
+     * 真实登录态核验：请求 `${baseUrl}/index.php` 并解析顶部导航栏登录状态。
+     * - 若包含 `您尚未 登錄`/`您尚未登录` 或不包含 `退出`，说明 Cookie 与当前 UA 不匹配或凭证已失效；
+     * - 若成功检测到 `退出` 链接，提取真实用户名并更新持久化状态。
+     */
+    suspend fun verifyLoginStatus(baseUrl: String = httpClient.activeBaseUrl): LoginVerifyResult {
+        val indexUrl = httpClient.buildUrl("index.php", baseUrl)
+        val fetch = httpClient.getHtml(indexUrl)
+        if (!fetch.isSuccessful || fetch.html.isBlank()) {
+            return LoginVerifyResult(
+                verified = false,
+                message = "登录态核验请求失败：${fetch.diagnostics.errorMessage ?: "HTTP ${fetch.diagnostics.httpStatusCode}"}",
+                networkError = true,
+            )
+        }
+
+        val doc = Jsoup.parse(fetch.html)
+        val quitLink = doc.selectFirst("a[href*=action=quit]")
+            ?: doc.select("a").firstOrNull { it.text().trim() == "退出" }
+        val topHeaderText = buildString {
+            doc.select("div#header, div#menu, div.banner, div.guide, tr.tr2, td.h, .tiptop").forEach {
+                append(' ').append(it.text())
+            }
+            if (isBlank()) {
+                append(doc.body()?.text().orEmpty().take(1200))
+            }
+        }
+
+        val hasNotLoggedInText = topHeaderText.contains("您尚未 登錄") ||
+            topHeaderText.contains("您尚未登錄") ||
+            topHeaderText.contains("您尚未 登录") ||
+            topHeaderText.contains("您尚未登录")
+        val hasQuit = quitLink != null || topHeaderText.contains("退出")
+
+        if (hasNotLoggedInText || !hasQuit) {
+            return LoginVerifyResult(
+                verified = false,
+                message = "凭证校验未通过：站点仍识别为未登录（请核对 User-Agent 与 Cookie 来源浏览器一致，或使用内置网页登录）",
+            )
+        }
+
+        val detectedUsername = extractVerifiedUsername(doc, quitLink)
+        if (detectedUsername.isNotBlank()) {
+            settingsPreferences.saveAuthUsername(detectedUsername)
+            return LoginVerifyResult(
+                verified = true,
+                username = detectedUsername,
+                message = "已登录：$detectedUsername（服务端核验通过）",
+            )
+        }
+
+        return LoginVerifyResult(
+            verified = true,
+            username = "",
+            message = "已登录（服务端核验通过）",
+        )
+    }
+
+    private fun extractVerifiedUsername(doc: Document, quitLink: org.jsoup.nodes.Element?): String {
+        // 1. 优先从退出链接同一容器内的 u.php / profile.php 链接提取用户名
+        val container = quitLink?.parent()
+        val ignoredLinkTexts = setOf(
+            "退出", "登錄", "登录", "註冊", "注册", "個人資料", "个人资料",
+            "控制面板", "短消息", "短信", "我的主題", "我的主题", "收藏", "搜索", "幫助", "帮助",
+        )
+        if (container != null) {
+            val userAnchor = container.select("a[href*=u.php], a[href*=profile.php]").firstOrNull { a ->
+                val txt = a.text().trim()
+                txt.length in 2..32 && txt !in ignoredLinkTexts
+            }
+            if (userAnchor != null) return userAnchor.text().trim()
+
+            // 2. 尝试从退出链接前方的纯文本提取（如 `deku | 退出` 或 `歡迎您回來 deku`）
+            val containerText = container.text().replace(Regex("""\s+"""), " ").trim()
+            Regex("""([^\s|｜\[\]()（）:：]{2,30})\s*[|｜]\s*退出""").find(containerText)
+                ?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it !in ignoredLinkTexts }
+                ?.let { return it }
+            Regex("""(?:歡迎|欢迎|用戶|用户|會員|会员)[^A-Za-z0-9\u4e00-\u9fa5]{0,4}([A-Za-z0-9_\u4e00-\u9fa5-]{2,30})""")
+                .find(containerText)
+                ?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it !in ignoredLinkTexts }
+                ?.let { return it }
+        }
+
+        // 3. 全局回退查找 u.php?action=show 链接
+        val globalUserLink = doc.select("a[href*=u.php?action=show]").firstOrNull { a ->
+            val txt = a.text().trim()
+            txt.length in 2..32 && txt !in ignoredLinkTexts
+        }
+        return globalUserLink?.text()?.trim().orEmpty()
     }
 
     private fun isValidImageBytes(bytes: ByteArray): Boolean {

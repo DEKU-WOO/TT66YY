@@ -34,13 +34,25 @@ class DomainManager(
     )
     val domainState: StateFlow<DomainState> = _domainState.asStateFlow()
 
+    private val _customUserAgent = MutableStateFlow("")
+    val customUserAgent: StateFlow<String> = _customUserAgent.asStateFlow()
+
+    val effectiveUserAgent: String
+        get() = _customUserAgent.value.trim().ifBlank { NetworkClientFactory.DESKTOP_CHROME_UA }
+
     init {
         scope.launch {
             domainPreferences.ensureMigrated()
             val initial = domainPreferences.getCurrentState()
             _domainState.value = initial
+            _customUserAgent.value = domainPreferences.getCustomUserAgent()
             if (!initializedDeferred.isCompleted) {
                 initializedDeferred.complete(Unit)
+            }
+            launch {
+                domainPreferences.customUserAgentFlow.collect { ua ->
+                    _customUserAgent.value = ua
+                }
             }
             domainPreferences.domainStateFlow.collect { state ->
                 _domainState.value = state
@@ -117,6 +129,12 @@ class DomainManager(
                 ?: _domainState.value.activeBaseUrl,
         )
         return changed
+    }
+
+    suspend fun setCustomUserAgent(rawUa: String): String {
+        val saved = domainPreferences.setCustomUserAgent(rawUa)
+        _customUserAgent.value = saved
+        return saved
     }
 
     suspend fun addCustomDomain(rawUrl: String): String? {

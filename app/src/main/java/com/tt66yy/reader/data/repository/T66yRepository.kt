@@ -26,6 +26,7 @@ import com.tt66yy.reader.data.network.CaptchaFetchResult
 import com.tt66yy.reader.data.network.DomainManager
 import com.tt66yy.reader.data.network.LoginProbeResult
 import com.tt66yy.reader.data.network.LoginSubmitResult
+import com.tt66yy.reader.data.network.LoginVerifyResult
 import com.tt66yy.reader.data.network.T66yAuthClient
 import com.tt66yy.reader.data.network.T66yHttpClient
 import com.tt66yy.reader.data.parser.BoardParser
@@ -82,6 +83,9 @@ class T66yRepository(
     private val boardPageCache = ConcurrentHashMap<String, CachedBoardPage>()
 
     val domainState: StateFlow<DomainState> = domainManager.domainState
+    val customUserAgent: StateFlow<String> = domainManager.customUserAgent
+    val effectiveUserAgent: String
+        get() = domainManager.effectiveUserAgent
     val inFlightPreviewTids: StateFlow<Set<String>> = previewPrefetchManager.inFlightTidsFlow
     val authSessionFlow: Flow<AuthSessionState> = settingsPreferences.authSessionFlow
     val webDavConfigFlow: Flow<WebDavConfig> = settingsPreferences.webDavConfigFlow
@@ -309,6 +313,12 @@ class T66yRepository(
 
     suspend fun importCookieLogin(rawCookie: String): LoginSubmitResult =
         authClient.importCookieLogin(rawCookie)
+
+    suspend fun setCustomUserAgent(rawUa: String): String =
+        domainManager.setCustomUserAgent(rawUa)
+
+    suspend fun verifyLoginStatus(baseUrl: String = domainManager.currentBaseUrl): LoginVerifyResult =
+        authClient.verifyLoginStatus(baseUrl)
 
     suspend fun saveAndTestWebDav(config: WebDavConfig): WebDavTestResult {
         settingsPreferences.saveWebDavConfig(config)

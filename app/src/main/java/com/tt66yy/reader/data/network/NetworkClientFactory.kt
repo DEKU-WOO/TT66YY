@@ -68,7 +68,7 @@ class NetworkClientFactory(
             !existingAccept.contains("text/html", ignoreCase = true)
 
         val builder = original.newBuilder()
-            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("User-Agent", domainManager.effectiveUserAgent)
             .header("Accept", existingAccept ?: HTML_ACCEPT)
             .header("Accept-Language", ACCEPT_LANGUAGE)
             .header("Connection", "keep-alive")
@@ -96,7 +96,7 @@ class NetworkClientFactory(
         val original = chain.request()
         val builder = original.newBuilder()
             .removeHeader("Referer")
-            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("User-Agent", domainManager.effectiveUserAgent)
             .header("Accept", HTML_ACCEPT)
             .header("Accept-Language", ACCEPT_LANGUAGE)
             .header("Upgrade-Insecure-Requests", "1")
@@ -117,7 +117,7 @@ class NetworkClientFactory(
         )
 
         val builder = original.newBuilder()
-            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("User-Agent", domainManager.effectiveUserAgent)
             .header("Accept", IMAGE_ACCEPT)
             .header("Accept-Language", ACCEPT_LANGUAGE)
 
@@ -144,7 +144,7 @@ class NetworkClientFactory(
     companion object {
         const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0"
 
         private const val HTML_ACCEPT =
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"

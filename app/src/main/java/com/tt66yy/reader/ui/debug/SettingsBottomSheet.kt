@@ -94,7 +94,8 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit,
     onSubmitLogin: (username: String, password: String, question: String, answer: String, gdcode: String) -> Unit,
     onRefreshCaptcha: () -> Unit,
-    onImportCookieLogin: (rawCookie: String) -> Unit,
+    onImportCookieLogin: (rawCookie: String, customUserAgent: String) -> Unit,
+    onOpenWebViewLogin: () -> Unit,
     onLogout: () -> Unit,
     onTestWebDav: (WebDavConfig) -> Unit,
     onSelectRetentionDays: (Int) -> Unit,
@@ -138,7 +139,14 @@ fun SettingsBottomSheet(
     var questionAnswer by remember { mutableStateOf("") }
     var captchaInput by remember { mutableStateOf("") }
     var rawCookieInput by remember { mutableStateOf("") }
+    var customUaInput by remember { mutableStateOf(state.customUserAgent) }
     var questionMenuExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.customUserAgent) {
+        if (customUaInput.isBlank() && state.customUserAgent.isNotBlank()) {
+            customUaInput = state.customUserAgent
+        }
+    }
 
     // 第二段：飞牛 WebDAV 输入状态（随 DataStore 首次同步）
     var davUrl by remember { mutableStateOf(state.webDavConfig.url) }
@@ -184,19 +192,32 @@ fun SettingsBottomSheet(
             // ==================== 第一段：草榴登录信息 ====================
             SectionHeader(title = "1. 草榴登录信息（解锁真实单版块搜索）")
 
-            if (state.authSession.isLoggedIn) {
+            if (state.authSession.isLoggedIn || state.isVerifyingLogin || state.loginVerified != null) {
                 val activeKeys = PersistentCookieJar.prioritizeDisplayCookieNames(
                     state.authSession.activeCookieNames,
                     maxCount = 5,
                 )
                 val statusLabel = when {
-                    activeKeys.isNotEmpty() -> "已登录：Cookie (${activeKeys.joinToString(", ")})"
-                    state.authSession.username.isNotBlank() -> "已登录：${state.authSession.username}"
-                    else -> "已登录：Cookie 会话有效"
+                    state.isVerifyingLogin -> "正在向服务端核验登录态…"
+                    state.loginVerified == true && !state.verifiedStatusText.isNullOrBlank() -> state.verifiedStatusText
+                    state.loginVerified == false -> "凭证校验未通过（站点识别为未登录）"
+                    activeKeys.isNotEmpty() -> "已存 Cookie (${activeKeys.joinToString(", ")})"
+                    state.authSession.username.isNotBlank() -> "已存会话：${state.authSession.username}"
+                    else -> "已存 Cookie 会话"
+                }
+                val bannerContainerColor = if (state.loginVerified == false) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                }
+                val bannerContentColor = if (state.loginVerified == false) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onPrimaryContainer
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    color = bannerContainerColor,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -210,19 +231,30 @@ fun SettingsBottomSheet(
                             text = statusLabel,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = bannerContentColor,
                             modifier = Modifier.weight(1f),
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = onLogout,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp),
-                        ) {
-                            Text("退出登录", style = MaterialTheme.typography.labelSmall)
+                        if (state.authSession.isLoggedIn) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onLogout,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text("退出登录", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
+            }
+
+            // 内置同源 WebView 网页登录（自动同步 Cookie 且强制同 UA，免手动抓 Cookie）
+            Button(
+                onClick = onOpenWebViewLogin,
+                enabled = !state.isLoggingIn && !state.isVerifyingLogin,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("内置网页登录（免手动抓 Cookie）")
             }
 
             FocusBringIntoViewTextField(
@@ -398,17 +430,24 @@ fun SettingsBottomSheet(
                 )
             }
 
-            // Cookie 快捷粘贴登录（绕过镜像站 ck.php HTTP 500 兜底方案）
+            // Cookie 快捷粘贴登录 + 可选自定义 User-Agent（确保与 winduser 来源浏览器一致）
             FocusBringIntoViewTextField(
                 value = rawCookieInput,
                 onValueChange = { rawCookieInput = it },
                 label = "Cookie 粘贴登录（从浏览器复制整串 Cookie）",
                 singleLine = false,
+                imeAction = ImeAction.Next,
+            )
+            FocusBringIntoViewTextField(
+                value = customUaInput,
+                onValueChange = { customUaInput = it },
+                label = "浏览器 User-Agent（可选，默认 Edge 138）",
+                singleLine = true,
                 imeAction = ImeAction.Done,
             )
             OutlinedButton(
-                onClick = { onImportCookieLogin(rawCookieInput) },
-                enabled = !state.isLoggingIn && rawCookieInput.isNotBlank(),
+                onClick = { onImportCookieLogin(rawCookieInput, customUaInput) },
+                enabled = !state.isLoggingIn && !state.isVerifyingLogin && rawCookieInput.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("保存 Cookie 登录")

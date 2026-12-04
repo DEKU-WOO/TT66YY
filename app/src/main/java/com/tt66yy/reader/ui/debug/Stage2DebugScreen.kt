@@ -136,6 +136,7 @@ fun Stage2DebugScreen(
     var topHeaderBottomPx by remember { mutableFloatStateOf(0f) }
     var showAddDomainDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showWebViewLoginDialog by remember { mutableStateOf(false) }
 
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -255,6 +256,7 @@ fun Stage2DebugScreen(
                     },
                     onOpenSettings = {
                         viewModel.refreshCacheDashboard()
+                        viewModel.verifyLoginStatus()
                         showSettingsSheet = true
                     },
                     onThreadClick = viewModel::openThreadDetail,
@@ -302,12 +304,25 @@ fun Stage2DebugScreen(
             onSubmitLogin = viewModel::submitT66yLogin,
             onRefreshCaptcha = viewModel::refreshLoginCaptcha,
             onImportCookieLogin = viewModel::importCookieLogin,
+            onOpenWebViewLogin = { showWebViewLoginDialog = true },
             onLogout = viewModel::logoutT66y,
             onTestWebDav = viewModel::saveAndTestWebDav,
             onSelectRetentionDays = viewModel::setCacheRetentionDays,
             onSelectImageCacheMaxMb = viewModel::setImageCacheMaxMb,
             onCleanExpiredOnly = viewModel::cleanExpiredCacheOnly,
             onClearAllCache = viewModel::clearAllCaches,
+        )
+    }
+
+    if (showWebViewLoginDialog) {
+        WebViewLoginDialog(
+            baseUrl = uiState.domainState.activeBaseUrl,
+            effectiveUserAgent = uiState.settingsSheet.effectiveUserAgent,
+            onDismiss = { showWebViewLoginDialog = false },
+            onCookiesCaptured = { rawCookie ->
+                showWebViewLoginDialog = false
+                viewModel.onWebViewLoginCaptured(rawCookie)
+            },
         )
     }
 }
