@@ -14,6 +14,8 @@ data class NetworkDiagnostics(
     val contentLengthBytes: Int = 0,
     val htmlSnippet: String = "",
     val errorMessage: String? = null,
+    /** 若本次请求触发了 403/超时 自动故障转移，记录切换说明 */
+    val failoverNotice: String? = null,
 )
 
 /**
@@ -43,6 +45,8 @@ data class DomainPingResult(
 data class MirrorDiscoveryResult(
     val discoveredDomains: List<String>,
     val sourceUrl: String,
+    val publishPageUrl: String? = null,
+    val hopSummary: String? = null,
     val updatedHint: String?,
     val errorMessage: String? = null,
     val diagnostics: NetworkDiagnostics? = null,
@@ -57,19 +61,34 @@ data class DomainState(
     val customDomains: List<String>,
 ) {
     /**
-     * 下拉列表展示的完整可用域名：永久域名 https://t66y.com 始终固定首位，其余去重排列。
+     * 下拉列表展示的完整可用域名：官方镜像优先排列，自定义域名次之，永久主站 https://t66y.com 固定保留兜底。
      */
     val allAvailableDomains: List<String>
         get() = buildList {
-            add(PERMANENT_BASE_URL)
             discoveredMirrors.forEach { if (it !in this) add(it) }
+            DEFAULT_MIRRORS.forEach { if (it !in this) add(it) }
             customDomains.forEach { if (it !in this) add(it) }
-            if (activeBaseUrl.isNotBlank() && activeBaseUrl !in this) {
+            if (activeBaseUrl.isNotBlank() &&
+                !activeBaseUrl.equals(PERMANENT_BASE_URL, ignoreCase = true) &&
+                activeBaseUrl !in this
+            ) {
                 add(activeBaseUrl)
+            }
+            if (PERMANENT_BASE_URL !in this) {
+                add(PERMANENT_BASE_URL)
             }
         }
 
     companion object {
         const val PERMANENT_BASE_URL = "https://t66y.com"
+
+        /** 首次启动预置的官方实测可用免翻镜像池 */
+        val DEFAULT_MIRRORS: List<String> = listOf(
+            "https://ce.rxpyqa.info",
+            "https://ce.vymfzy.info",
+            "https://ce.5a5rh8.info",
+        )
+
+        val DEFAULT_ACTIVE_BASE_URL: String = DEFAULT_MIRRORS.first()
     }
 }

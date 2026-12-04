@@ -57,7 +57,10 @@ class AppContainer(context: Context) {
     }
 
     val mirrorDiscoveryParser: MirrorDiscoveryParser by lazy {
-        MirrorDiscoveryParser(httpClient = httpClient)
+        MirrorDiscoveryParser(
+            httpClient = httpClient,
+            domainManager = domainManager,
+        )
     }
 
     val boardParser: BoardParser by lazy {

@@ -23,8 +23,8 @@ class DomainManager(
 
     private val _domainState = MutableStateFlow(
         DomainState(
-            activeBaseUrl = DomainState.PERMANENT_BASE_URL,
-            discoveredMirrors = emptyList(),
+            activeBaseUrl = DomainState.DEFAULT_ACTIVE_BASE_URL,
+            discoveredMirrors = DomainState.DEFAULT_MIRRORS,
             customDomains = emptyList(),
         ),
     )
@@ -39,7 +39,17 @@ class DomainManager(
     }
 
     val currentBaseUrl: String
-        get() = _domainState.value.activeBaseUrl.ifBlank { DomainState.PERMANENT_BASE_URL }
+        get() = _domainState.value.activeBaseUrl.ifBlank { DomainState.DEFAULT_ACTIVE_BASE_URL }
+
+    /**
+     * 获取自动故障转移候选域名列表：排除当前失败域名，镜像与自定义域名优先，永久主站最后兜底。
+     */
+    fun getFailoverCandidates(excludeBaseUrl: String): List<String> {
+        val normalizedExclude = excludeBaseUrl.trimEnd('/').lowercase()
+        return _domainState.value.allAvailableDomains.filter {
+            it.trimEnd('/').lowercase() != normalizedExclude
+        }
+    }
 
     fun isKnownSiteHost(host: String): Boolean {
         val lower = host.lowercase()

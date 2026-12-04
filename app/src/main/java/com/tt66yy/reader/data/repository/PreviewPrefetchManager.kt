@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -23,13 +24,15 @@ import kotlinx.serialization.json.Json
 import org.jsoup.Jsoup
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
- * 列表页后台低并发异步预览预取池：
- * - 使用 Semaphore(permits = 3) 严格限制并发网络请求数 <= 3，避免触发反采集或限流；
- * - 内置 inFlightTids 并发去重，支持切换版块/翻页时自动取消旧批次未执行任务；
- * - 优先命中 Room 缓存（未过期直接返回），未命中则后台拉取首帖 HTML 提取前 4 图、总图数、前 50 字摘要及楼主 uid 并持久化；
- * - 记录本次会话实时抓取的 tid 集合，供调试 UI 直观标注 `[缓存]` 或 `[实时]`。
+ * 列表页后台低并发异步预览预取池（防风控增强版）：
+ * - 使用 Semaphore(permits = 2) 严格限制并发数 <= 2；
+ * - 默认仅预取列表前 12 条，防止切版块产生请求脉冲；
+ * - 每次发出预取网络请求前注入 350ms ~ 750ms 随机抖动延迟；
+ * - 一旦任一请求返回 HTTP 403 或 429，立即触发 60 秒熔断并暂停当前批次剩余预取任务。
  */
 class PreviewPrefetchManager(
     private val previewCacheDao: PreviewCacheDao,
@@ -42,6 +45,9 @@ class PreviewPrefetchManager(
 
     /** 记录本次会话实时拉取成功的 tid，用于调试界面区分 [实时] 与 [缓存] */
     private val freshlyFetchedTids = MutableStateFlow<Set<String>>(emptySet())
+
+    /** 403/429 熔断截止时间戳（毫秒） */
+    private val circuitBreakerUntilMs = AtomicLong(0L)
 
     @Volatile
     private var currentBatchJob: Job? = null
@@ -75,23 +81,24 @@ class PreviewPrefetchManager(
     }
 
     /**
-     * 取消上一批次（旧版块/旧页码）的未执行预取队列，并为当前列表启动低并发后台预取。
+     * 取消上一批次未执行预取队列，并为当前列表前 12 条启动低并发限速后台预取。
      */
     fun schedulePrefetch(threads: List<ThreadSummary>) {
         currentBatchJob?.cancel()
         if (threads.isEmpty()) return
+        if (isCircuitOpen()) return
 
+        val cappedThreads = threads.take(MAX_PREFETCH_ITEMS)
         currentBatchJob = scope.launch {
             val now = System.currentTimeMillis()
             val expireBefore = now - CACHE_TTL_MS
 
-            // 后台轻量清理过期与超容量缓存
             runCatching {
                 previewCacheDao.deleteExpired(expireBefore)
                 previewCacheDao.trimToMaxRows(MAX_CACHE_ROWS)
             }
 
-            threads.forEach { thread ->
+            cappedThreads.forEach { thread ->
                 launch {
                     prefetchSingleThread(thread, now)
                 }
@@ -113,7 +120,18 @@ class PreviewPrefetchManager(
     suspend fun getCachedAuthorUid(tid: String): String? =
         previewCacheDao.getByTid(tid)?.authorUid
 
+    private fun isCircuitOpen(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < circuitBreakerUntilMs.get()
+
+    private fun tripCircuitBreaker() {
+        circuitBreakerUntilMs.set(System.currentTimeMillis() + CIRCUIT_BREAKER_PAUSE_MS)
+        currentBatchJob?.cancel()
+        currentBatchJob = null
+    }
+
     private suspend fun prefetchSingleThread(thread: ThreadSummary, nowMs: Long) {
+        if (isCircuitOpen()) return
+
         val tid = thread.tid
         val existing = previewCacheDao.getByTid(tid)
         if (existing != null && (nowMs - existing.updatedAt) < CACHE_TTL_MS) {
@@ -126,20 +144,34 @@ class PreviewPrefetchManager(
 
         try {
             semaphore.withPermit {
-                // 获取信号量后再次检查是否已被其他协程写入
+                if (isCircuitOpen()) return@withPermit
+
+                // 获取信号量后再次检查缓存
                 val recheck = previewCacheDao.getByTid(tid)
                 if (recheck != null && (System.currentTimeMillis() - recheck.updatedAt) < CACHE_TTL_MS) {
-                    return
+                    return@withPermit
                 }
+
+                // 防风控随机抖动延迟：350ms ~ 750ms
+                val jitterMs = Random.nextLong(MIN_REQUEST_DELAY_MS, MAX_REQUEST_DELAY_MS + 1)
+                delay(jitterMs)
+
+                if (isCircuitOpen()) return@withPermit
 
                 val baseUrl = httpClient.activeBaseUrl
                 val targetUrl = httpClient.buildUrl(
                     thread.relativeUrl.ifBlank { "read.php?tid=$tid" },
                     baseUrl,
                 )
-                val fetch = httpClient.getHtml(targetUrl)
+                // 后台预取关闭自动故障转移，精准捕获 403/429 并熔断暂停 60 秒
+                val fetch = httpClient.getHtml(targetUrl, allowFailover = false)
+                val statusCode = fetch.diagnostics.httpStatusCode
+                if (statusCode == 403 || statusCode == 429) {
+                    tripCircuitBreaker()
+                    return@withPermit
+                }
                 if (!fetch.isSuccessful || fetch.html.isBlank()) {
-                    return
+                    return@withPermit
                 }
 
                 val doc = Jsoup.parse(fetch.html)
@@ -174,9 +206,13 @@ class PreviewPrefetchManager(
     }
 
     companion object {
-        private const val MAX_CONCURRENCY = 3
+        private const val MAX_CONCURRENCY = 2
+        private const val MAX_PREFETCH_ITEMS = 12
+        private const val MIN_REQUEST_DELAY_MS = 350L
+        private const val MAX_REQUEST_DELAY_MS = 750L
+        private const val CIRCUIT_BREAKER_PAUSE_MS = 60_000L
         private const val MAX_PREVIEW_IMAGES = 4
-        private const val CACHE_TTL_MS = 24L * 60L * 60L * 1000L // 24 小时有效期
+        private const val CACHE_TTL_MS = 24L * 60L * 60L * 1000L
         private const val MAX_CACHE_ROWS = 1500
     }
 }

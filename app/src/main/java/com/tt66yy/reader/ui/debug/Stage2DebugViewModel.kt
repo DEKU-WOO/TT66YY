@@ -27,8 +27,8 @@ enum class DebugSubMode(val label: String) {
 
 data class Stage2DebugUiState(
     val domainState: DomainState = DomainState(
-        activeBaseUrl = DomainState.PERMANENT_BASE_URL,
-        discoveredMirrors = emptyList(),
+        activeBaseUrl = DomainState.DEFAULT_ACTIVE_BASE_URL,
+        discoveredMirrors = DomainState.DEFAULT_MIRRORS,
         customDomains = emptyList(),
     ),
     val isPinging: Boolean = false,
@@ -129,7 +129,8 @@ class Stage2DebugViewModel(
             _uiState.update { it.copy(isDiscoveringMirrors = true, statusBanner = null) }
             val result = repository.discoverAndSaveMirrors()
             val msg = if (result.discoveredDomains.isNotEmpty()) {
-                "抓取到 ${result.discoveredDomains.size} 个免翻镜像（来源：${result.sourceUrl}）"
+                result.hopSummary
+                    ?: "抓取到 ${result.discoveredDomains.size} 个免翻镜像（发布页：${result.publishPageUrl ?: result.sourceUrl}）"
             } else {
                 "镜像抓取失败：${result.errorMessage ?: "未提取到有效域名"}"
             }
@@ -181,6 +182,7 @@ class Stage2DebugViewModel(
                     isLoadingBoard = false,
                     boardPageResult = result,
                     previews = emptyMap(),
+                    statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
                 )
             }
 

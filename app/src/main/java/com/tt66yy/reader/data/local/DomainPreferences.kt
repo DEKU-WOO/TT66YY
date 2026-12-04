@@ -31,13 +31,19 @@ class DomainPreferences(
     }
 
     val domainStateFlow: Flow<DomainState> = context.domainDataStore.data.map { prefs ->
+        val savedMirrors = decodeUrlList(prefs[Keys.DISCOVERED_MIRRORS])
+        val effectiveMirrors = if (savedMirrors.isNotEmpty()) {
+            savedMirrors
+        } else {
+            DomainState.DEFAULT_MIRRORS
+        }
         val active = normalizeBaseUrl(prefs[Keys.ACTIVE_BASE_URL])
-            ?: DomainState.PERMANENT_BASE_URL
-        val discovered = decodeUrlList(prefs[Keys.DISCOVERED_MIRRORS])
+            ?: effectiveMirrors.firstOrNull()
+            ?: DomainState.DEFAULT_ACTIVE_BASE_URL
         val custom = decodeUrlList(prefs[Keys.CUSTOM_DOMAINS])
         DomainState(
             activeBaseUrl = active,
-            discoveredMirrors = discovered,
+            discoveredMirrors = effectiveMirrors,
             customDomains = custom,
         )
     }
@@ -45,7 +51,7 @@ class DomainPreferences(
     suspend fun getCurrentState(): DomainState = domainStateFlow.first()
 
     suspend fun setActiveBaseUrl(rawUrl: String): String {
-        val normalized = normalizeBaseUrl(rawUrl) ?: DomainState.PERMANENT_BASE_URL
+        val normalized = normalizeBaseUrl(rawUrl) ?: DomainState.DEFAULT_ACTIVE_BASE_URL
         context.domainDataStore.edit { prefs ->
             prefs[Keys.ACTIVE_BASE_URL] = normalized
         }

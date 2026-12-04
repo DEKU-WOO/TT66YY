@@ -330,8 +330,9 @@ private fun DomainControlHeader(
                         uiState.domainState.allAvailableDomains.forEach { domain ->
                             val isPermanent = domain == DomainState.PERMANENT_BASE_URL
                             val tag = when {
-                                isPermanent -> " [永久]"
-                                domain in uiState.domainState.discoveredMirrors -> " [镜像]"
+                                isPermanent -> " [永久主站]"
+                                domain in uiState.domainState.discoveredMirrors ||
+                                    domain in DomainState.DEFAULT_MIRRORS -> " [镜像]"
                                 else -> " [自定义]"
                             }
                             DropdownMenuItem(
@@ -412,10 +413,10 @@ private fun DomainControlHeader(
                     if (mirror != null) {
                         if (isNotEmpty()) append(" | ")
                         if (mirror.discoveredDomains.isNotEmpty()) {
-                            append("镜像: ${mirror.discoveredDomains.size}个")
+                            append(mirror.hopSummary ?: "镜像: ${mirror.discoveredDomains.size}个")
                             mirror.updatedHint?.let { append(" ($it)") }
                         } else {
-                            append("镜像抓取失败: ${mirror.errorMessage}")
+                            append(mirror.hopSummary ?: "镜像抓取失败: ${mirror.errorMessage}")
                         }
                     }
                 }
@@ -547,6 +548,13 @@ private fun BoardListDebugPane(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (!d.failoverNotice.isNullOrBlank()) {
+                            Text(
+                                text = "自动切换: ${d.failoverNotice}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         if (!d.errorMessage.isNullOrBlank()) {
                             Text(
                                 text = "错误: ${d.errorMessage}",
@@ -1236,6 +1244,9 @@ private fun CollapsibleDiagnosticsCard(diagnostics: NetworkDiagnostics) {
                     appendLine("Charset:     ${diagnostics.detectedCharset} (${diagnostics.charsetSource})")
                     appendLine("Duration:    fetch=${diagnostics.fetchDurationMs}ms, parse=${diagnostics.parseDurationMs}ms")
                     appendLine("Body Size:   ${diagnostics.contentLengthBytes} bytes")
+                    if (!diagnostics.failoverNotice.isNullOrBlank()) {
+                        appendLine("Failover:    ${diagnostics.failoverNotice}")
+                    }
                     if (!diagnostics.errorMessage.isNullOrBlank()) {
                         appendLine("Error:       ${diagnostics.errorMessage}")
                     }

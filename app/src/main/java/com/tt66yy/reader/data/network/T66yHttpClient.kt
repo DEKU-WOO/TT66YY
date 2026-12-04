@@ -6,6 +6,7 @@ import com.tt66yy.reader.data.model.HtmlFetchResult
 import com.tt66yy.reader.data.model.NetworkDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,7 +17,8 @@ import java.nio.charset.Charset
 /**
  * 统一 HTML 网络访问封装：
  * - 所有响应体一律通过 `response.body.bytes()` 读取原始字节流，交由 [HtmlCharsetDecoder] 自动解码；
- * - 记录耗时、状态码、最终 URL、编码来源及 HTML 片段供真机调试面板展示。
+ * - 内置 403 / 连接超时自动故障转移：请求当前激活站点失败时，自动尝试候选镜像池下一个域名重试，
+ *   成功后持久化切换 `activeBaseUrl` 并在诊断信息 `failoverNotice` 中记录。
  */
 class T66yHttpClient(
     private val htmlClient: OkHttpClient,
@@ -40,15 +42,16 @@ class T66yHttpClient(
     suspend fun getHtml(
         url: String,
         referer: String? = null,
+        allowFailover: Boolean = true,
     ): HtmlFetchResult = withContext(Dispatchers.IO) {
-        val startMs = SystemClock.elapsedRealtime()
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .get()
-        if (!referer.isNullOrBlank()) {
-            requestBuilder.header("Referer", referer)
+        val initialResult = executeGetOnce(url, referer)
+        if (!allowFailover || !shouldFailover(initialResult)) {
+            return@withContext initialResult
         }
-        executeHtmlRequest(requestBuilder.build(), url, startMs)
+        tryFailoverGet(
+            originalUrl = url,
+            initialResult = initialResult,
+        )
     }
 
     /**
@@ -59,7 +62,132 @@ class T66yHttpClient(
         formFields: Map<String, String>,
         formCharset: Charset = Charset.forName("GB18030"),
         referer: String? = null,
+        allowFailover: Boolean = true,
     ): HtmlFetchResult = withContext(Dispatchers.IO) {
+        val initialResult = executePostOnce(url, formFields, formCharset, referer)
+        if (!allowFailover || !shouldFailover(initialResult)) {
+            return@withContext initialResult
+        }
+        tryFailoverPost(
+            originalUrl = url,
+            formFields = formFields,
+            formCharset = formCharset,
+            initialResult = initialResult,
+        )
+    }
+
+    /**
+     * 测速与连通性探测：强制关闭自动故障转移，真实反映目标域名的状态码与延迟。
+     */
+    suspend fun pingDomain(baseUrl: String): DomainPingResult {
+        val targetUrl = buildUrl("index.php", baseUrl = baseUrl)
+        val result = getHtml(targetUrl, allowFailover = false)
+        return DomainPingResult(
+            baseUrl = baseUrl.trimEnd('/'),
+            reachable = result.isSuccessful && result.html.isNotBlank(),
+            httpStatusCode = result.diagnostics.httpStatusCode,
+            durationMs = result.diagnostics.fetchDurationMs,
+            detectedCharset = result.diagnostics.detectedCharset,
+            errorMessage = result.diagnostics.errorMessage,
+        )
+    }
+
+    private fun shouldFailover(result: HtmlFetchResult): Boolean {
+        val code = result.diagnostics.httpStatusCode
+        return code == 403 || code == 0
+    }
+
+    private suspend fun tryFailoverGet(
+        originalUrl: String,
+        initialResult: HtmlFetchResult,
+    ): HtmlFetchResult {
+        val parsed = originalUrl.toHttpUrlOrNull() ?: return initialResult
+        val currentActiveBase = domainManager.currentBaseUrl.trimEnd('/')
+        val currentActiveHost = currentActiveBase.toHttpUrlOrNull()?.host ?: return initialResult
+        if (!parsed.host.equals(currentActiveHost, ignoreCase = true)) {
+            return initialResult
+        }
+
+        val candidates = domainManager.getFailoverCandidates(excludeBaseUrl = currentActiveBase)
+        val failedReason = if (initialResult.diagnostics.httpStatusCode == 403) "HTTP 403" else "连接/超时异常"
+
+        for (candidateBase in candidates) {
+            val switchedUrl = replaceBaseUrl(originalUrl, candidateBase) ?: continue
+            val retryResult = executeGetOnce(switchedUrl, referer = "${candidateBase.trimEnd('/')}/")
+            if (retryResult.isSuccessful && retryResult.html.isNotBlank()) {
+                val persisted = domainManager.switchBaseUrl(candidateBase)
+                val notice = "原域名 $currentActiveBase $failedReason，已自动切换至可用镜像 $persisted"
+                return retryResult.copy(
+                    diagnostics = retryResult.diagnostics.copy(failoverNotice = notice),
+                )
+            }
+        }
+        return initialResult
+    }
+
+    private suspend fun tryFailoverPost(
+        originalUrl: String,
+        formFields: Map<String, String>,
+        formCharset: Charset,
+        initialResult: HtmlFetchResult,
+    ): HtmlFetchResult {
+        val parsed = originalUrl.toHttpUrlOrNull() ?: return initialResult
+        val currentActiveBase = domainManager.currentBaseUrl.trimEnd('/')
+        val currentActiveHost = currentActiveBase.toHttpUrlOrNull()?.host ?: return initialResult
+        if (!parsed.host.equals(currentActiveHost, ignoreCase = true)) {
+            return initialResult
+        }
+
+        val candidates = domainManager.getFailoverCandidates(excludeBaseUrl = currentActiveBase)
+        val failedReason = if (initialResult.diagnostics.httpStatusCode == 403) "HTTP 403" else "连接/超时异常"
+
+        for (candidateBase in candidates) {
+            val switchedUrl = replaceBaseUrl(originalUrl, candidateBase) ?: continue
+            val retryResult = executePostOnce(
+                url = switchedUrl,
+                formFields = formFields,
+                formCharset = formCharset,
+                referer = switchedUrl,
+            )
+            if (retryResult.isSuccessful && retryResult.html.isNotBlank()) {
+                val persisted = domainManager.switchBaseUrl(candidateBase)
+                val notice = "原域名 $currentActiveBase $failedReason，已自动切换至可用镜像 $persisted"
+                return retryResult.copy(
+                    diagnostics = retryResult.diagnostics.copy(failoverNotice = notice),
+                )
+            }
+        }
+        return initialResult
+    }
+
+    private fun replaceBaseUrl(originalUrl: String, newBaseUrl: String): String? {
+        val original = originalUrl.toHttpUrlOrNull() ?: return null
+        val targetBase = newBaseUrl.toHttpUrlOrNull() ?: return null
+        return original.newBuilder()
+            .scheme(targetBase.scheme)
+            .host(targetBase.host)
+            .port(targetBase.port)
+            .build()
+            .toString()
+    }
+
+    private fun executeGetOnce(url: String, referer: String?): HtmlFetchResult {
+        val startMs = SystemClock.elapsedRealtime()
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .get()
+        if (!referer.isNullOrBlank()) {
+            requestBuilder.header("Referer", referer)
+        }
+        return executeHtmlRequest(requestBuilder.build(), url, startMs)
+    }
+
+    private fun executePostOnce(
+        url: String,
+        formFields: Map<String, String>,
+        formCharset: Charset,
+        referer: String?,
+    ): HtmlFetchResult {
         val startMs = SystemClock.elapsedRealtime()
         val encodedBody = formFields.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, formCharset.name())}=${URLEncoder.encode(v, formCharset.name())}"
@@ -71,23 +199,7 @@ class T66yHttpClient(
         if (!referer.isNullOrBlank()) {
             requestBuilder.header("Referer", referer)
         }
-        executeHtmlRequest(requestBuilder.build(), url, startMs)
-    }
-
-    /**
-     * 测速与连通性探测：请求目标域名首页并返回状态码、耗时与检测编码。
-     */
-    suspend fun pingDomain(baseUrl: String): DomainPingResult {
-        val targetUrl = buildUrl("index.php", baseUrl = baseUrl)
-        val result = getHtml(targetUrl)
-        return DomainPingResult(
-            baseUrl = baseUrl.trimEnd('/'),
-            reachable = result.isSuccessful && result.html.isNotBlank(),
-            httpStatusCode = result.diagnostics.httpStatusCode,
-            durationMs = result.diagnostics.fetchDurationMs,
-            detectedCharset = result.diagnostics.detectedCharset,
-            errorMessage = result.diagnostics.errorMessage,
-        )
+        return executeHtmlRequest(requestBuilder.build(), url, startMs)
     }
 
     private fun executeHtmlRequest(

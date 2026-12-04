@@ -43,14 +43,20 @@ class NetworkClientFactory(
 
     private fun htmlHeaderInterceptor(): Interceptor = Interceptor { chain ->
         val original = chain.request()
+        val isSiteRequest = domainManager.isKnownSiteHost(original.url.host)
         val builder = original.newBuilder()
             .header("User-Agent", DESKTOP_CHROME_UA)
             .header("Accept", HTML_ACCEPT)
             .header("Accept-Language", ACCEPT_LANGUAGE)
             .header("Connection", "keep-alive")
+            .header("Upgrade-Insecure-Requests", "1")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", if (isSiteRequest) "same-origin" else "none")
+            .header("Sec-Fetch-User", "?1")
 
-        if (original.header("Referer") == null && domainManager.isKnownSiteHost(original.url.host)) {
-            builder.header("Referer", "${domainManager.currentBaseUrl}/")
+        if (original.header("Referer") == null && isSiteRequest) {
+            builder.header("Referer", "${original.url.scheme}://${original.url.host}/")
         }
         chain.proceed(builder.build())
     }
