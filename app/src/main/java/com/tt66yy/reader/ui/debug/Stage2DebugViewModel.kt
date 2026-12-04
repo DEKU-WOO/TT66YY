@@ -515,6 +515,31 @@ class Stage2DebugViewModel(
         }
     }
 
+    fun importCookieLogin(rawCookie: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isLoggingIn = true,
+                        loginFeedback = null,
+                    ),
+                )
+            }
+            val res = repository.importCookieLogin(rawCookie)
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isLoggingIn = false,
+                        loginFeedback = res.message,
+                        requireCaptcha = if (res.success) false else it.settingsSheet.requireCaptcha,
+                        captchaBytes = if (res.success) null else it.settingsSheet.captchaBytes,
+                        requireSecurityQuestion = if (res.success) false else it.settingsSheet.requireSecurityQuestion,
+                    ),
+                )
+            }
+        }
+    }
+
     fun saveAndTestWebDav(config: WebDavConfig) {
         viewModelScope.launch {
             _uiState.update {

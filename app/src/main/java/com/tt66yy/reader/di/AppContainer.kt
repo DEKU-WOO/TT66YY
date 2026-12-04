@@ -116,6 +116,7 @@ class AppContainer(context: Context) {
 
     val authClient: T66yAuthClient by lazy {
         T66yAuthClient(
+            appContext = appContext,
             httpClient = httpClient,
             cookieJar = networkClientFactory.cookieJar,
             settingsPreferences = settingsPreferences,

@@ -515,7 +515,8 @@ class ThreadDetailParser(
         val htmlText = contentElement.html()
         val plainText = contentElement.text()
         val torrentNamesInOrder = torrentFileNameRegex.findAll(plainText)
-            .map { it.groupValues[1].trim() }
+            .map { HtmlParseUtils.stripTorrentLabelPrefix(it.groupValues[1]) }
+            .filter { it.isNotBlank() }
             .distinct()
             .toList()
 
@@ -548,13 +549,14 @@ class ThreadDetailParser(
         }
 
         return foundHashes.entries.mapIndexed { index, (hash, nearName) ->
-            val rawTorrentName = nearName
-                ?: torrentNamesInOrder.getOrNull(index)
-                ?: torrentNamesInOrder.firstOrNull()
-                ?: buildFallbackTorrentName(fallbackTitle, index)
+            val cleanedRawName = HtmlParseUtils.stripTorrentLabelPrefix(
+                nearName
+                    ?: torrentNamesInOrder.getOrNull(index)
+                    ?: torrentNamesInOrder.firstOrNull(),
+            ).ifBlank { buildFallbackTorrentName(fallbackTitle, index) }
 
             val safeTorrentName = HtmlParseUtils.buildSafeTorrentFileName(
-                rawName = rawTorrentName,
+                rawName = cleanedRawName,
                 fallbackTitle = fallbackTitle,
                 index = index,
             )
@@ -563,7 +565,7 @@ class ThreadDetailParser(
             BtResourceItem(
                 hash = hash,
                 rmdownUrl = "https://www.rmdown.com/link.php?hash=$hash",
-                torrentFileName = rawTorrentName,
+                torrentFileName = cleanedRawName,
                 safeTorrentFileName = safeTorrentName,
                 offlineMagnet = offlineMagnet,
             )

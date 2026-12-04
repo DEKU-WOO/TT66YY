@@ -290,15 +290,18 @@ fun Stage2DebugScreen(
 
     if (showSettingsSheet) {
         val screenHeightDp = configuration.screenHeightDp.dp
-        val topHeaderBottomDp = with(density) { topHeaderBottomPx.toDp() }
-        val maxSheetHeightDp = (screenHeightDp - topHeaderBottomDp).coerceAtLeast(320.dp)
+        val lockedMaxSheetHeightDp = remember(showSettingsSheet) {
+            val topHeaderBottomDp = with(density) { topHeaderBottomPx.toDp() }
+            (screenHeightDp - topHeaderBottomDp).coerceAtLeast(320.dp)
+        }
 
         SettingsBottomSheet(
             state = uiState.settingsSheet,
-            maxSheetHeightDp = maxSheetHeightDp,
+            maxSheetHeightDp = lockedMaxSheetHeightDp,
             onDismiss = { showSettingsSheet = false },
             onSubmitLogin = viewModel::submitT66yLogin,
             onRefreshCaptcha = viewModel::refreshLoginCaptcha,
+            onImportCookieLogin = viewModel::importCookieLogin,
             onLogout = viewModel::logoutT66y,
             onTestWebDav = viewModel::saveAndTestWebDav,
             onSelectRetentionDays = viewModel::setCacheRetentionDays,
@@ -794,9 +797,11 @@ private fun ThreadDebugCard(
                 )
 
                 if (showCacheBadge) {
+                    val hasValidPreview = preview != null &&
+                        (preview.textSummary.isNotBlank() || preview.previewImages.isNotEmpty())
                     val (badgeText, badgeColor) = when {
-                        preview != null -> "[缓存]" to MaterialTheme.colorScheme.tertiary
                         isInFlight -> "[抓取中]" to MaterialTheme.colorScheme.primary
+                        hasValidPreview -> "[缓存]" to MaterialTheme.colorScheme.tertiary
                         else -> "[未完成]" to MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     Text(

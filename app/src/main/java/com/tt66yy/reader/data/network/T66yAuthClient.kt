@@ -1,8 +1,24 @@
 package com.tt66yy.reader.data.network
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.util.Base64
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.tt66yy.reader.data.local.SettingsPreferences
 import com.tt66yy.reader.data.parser.HtmlParseUtils
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.nio.charset.Charset
@@ -49,11 +65,11 @@ data class LoginSubmitResult(
 /**
  * 原生草榴 PHPWind 登录客户端：
  * - 复用全局持久化 CookieJar 对应的 [T66yHttpClient]，登录成功后自动持久化 `winduser` 等登录 Cookie；
- * - 请求 `${baseUrl}/login.php`（带 `Referer: ${baseUrl}/index.php`）真实提取验证码 `<img>` URL，
- *   并在需要验证码时自动拉取 + 用 [BitmapFactory.decodeByteArray] 校验有效图片；
- * - 若验证码拉取或解码失败，返回 HTTP 状态码与 Content-Type 诊断信息便于排查。
+ * - 支持真实提取验证码 `<img>` URL 与直连拉取；当镜像站 `ck.php` 返回 HTTP 500 时自动尝试离屏同源 WebView 兜底提取；
+ * - 若站点验证码服务仍不可用，明确引导使用「Cookie 快捷粘贴登录」兜底。
  */
 class T66yAuthClient(
+    private val appContext: Context,
     private val httpClient: T66yHttpClient,
     private val cookieJar: PersistentCookieJar,
     private val settingsPreferences: SettingsPreferences,
@@ -110,9 +126,9 @@ class T66yAuthClient(
 
     /**
      * 拉取并校验图形验证码图片：
-     * - 复用与登录完全相同的 `htmlClient`（共享 `PersistentCookieJar`）；
-     * - 显式携带 `Referer: ${baseUrl}/login.php` 与 `Accept: image/...`；
-     * - 使用 [BitmapFactory.decodeByteArray] 验证有效图片，解码失败时返回 HTTP 状态码与 Content-Type。
+     * 1. 优先复用与登录完全相同的 `htmlClient`（共享 `PersistentCookieJar`）+ `Referer: ${baseUrl}/login.php`；
+     * 2. 若直连返回 HTTP 500 或非图片，尝试离屏同源 WebView 加载 `${baseUrl}/login.php` 提取验证码图片；
+     * 3. 若站点验证码服务自身故障，明确引导使用下方「Cookie 粘贴登录」。
      */
     suspend fun fetchCaptchaImage(explicitUrl: String? = null): CaptchaFetchResult {
         val baseUrl = httpClient.activeBaseUrl
@@ -123,31 +139,62 @@ class T66yAuthClient(
 
         val targetUrl = appendTimestampParam(rawTemplate)
         val res = httpClient.getBinaryWithMeta(targetUrl, referer = loginReferer)
-        if (!res.isSuccessful) {
+        if (res.isSuccessful && isValidImageBytes(res.bytes)) {
             return CaptchaFetchResult(
-                imageBytes = null,
+                imageBytes = res.bytes,
                 imageUrl = targetUrl,
-                diagnosticMessage = "验证码加载失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "-" }}，${res.errorMessage ?: "请求异常"}）",
+                diagnosticMessage = null,
             )
         }
 
-        val decodedBitmap = runCatching {
-            BitmapFactory.decodeByteArray(res.bytes, 0, res.bytes.size)
-        }.getOrNull()
-
-        if (decodedBitmap == null) {
+        // 直连失败（尤其是镜像站 ck.php 返回 HTTP 500）时，尝试同源离屏 WebView 兜底提取
+        val wvBytes = fetchCaptchaViaWebView(loginReferer)
+        if (wvBytes != null && isValidImageBytes(wvBytes)) {
             return CaptchaFetchResult(
-                imageBytes = null,
-                imageUrl = targetUrl,
-                diagnosticMessage = "验证码解码失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "unknown" }}，大小=${res.bytes.size}B）",
+                imageBytes = wvBytes,
+                imageUrl = loginReferer,
+                diagnosticMessage = null,
             )
         }
-        decodedBitmap.recycle()
 
+        val hint = if (res.httpStatusCode >= 500) {
+            "镜像站验证码接口返回 HTTP ${res.httpStatusCode}，请直接使用下方「Cookie 粘贴登录」"
+        } else if (!res.isSuccessful) {
+            "验证码加载失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "-" }}），建议使用下方「Cookie 粘贴登录」"
+        } else {
+            "验证码解码失败（HTTP ${res.httpStatusCode}，Type=${res.contentType.ifBlank { "unknown" }}，大小=${res.bytes.size}B），建议使用下方「Cookie 粘贴登录」"
+        }
         return CaptchaFetchResult(
-            imageBytes = res.bytes,
+            imageBytes = null,
             imageUrl = targetUrl,
-            diagnosticMessage = null,
+            diagnosticMessage = hint,
+        )
+    }
+
+    /**
+     * Cookie 快捷粘贴登录（彻底绕过镜像站 ck.php HTTP 500）。
+     */
+    suspend fun importCookieLogin(rawCookie: String): LoginSubmitResult {
+        if (rawCookie.isBlank()) {
+            return LoginSubmitResult(success = false, message = "请先粘贴浏览器 Cookie 内容")
+        }
+        val activeHost = httpClient.activeBaseUrl.toHttpUrlOrNull()?.host ?: "t66y.com"
+        val res = cookieJar.importRawCookieHeader(rawCookie, domainHost = activeHost)
+        if (res.importedCount == 0) {
+            return LoginSubmitResult(
+                success = false,
+                message = "未解析到有效 Cookie 键值对，请确认格式为 name=value; name2=value2",
+            )
+        }
+        val extra = if (res.hasWindUser) {
+            "已识别登录凭证 winduser，单版块搜索已立即可用"
+        } else {
+            "已导入 ${res.importedCount} 项 Cookie（未检测到 winduser，如搜索仍提示未登录请确认已复制登录后的完整 Cookie）"
+        }
+        return LoginSubmitResult(
+            success = true,
+            message = "Cookie 导入成功：$extra",
+            username = if (res.hasWindUser) "Cookie登录(winduser)" else "Cookie登录(${res.importedCount}项)",
         )
     }
 
@@ -166,14 +213,13 @@ class T66yAuthClient(
         val baseUrl = httpClient.activeBaseUrl
         val loginUrl = httpClient.buildUrl("login.php", baseUrl)
 
-        // 若未输入验证码，先探测 login.php 是否要求验证码并自动拉取首张验证码图
         if (gdcode.isBlank()) {
             val probe = probeLoginPage()
             if (probe.requireCaptcha) {
                 val diagSuffix = probe.captchaDiagnostic?.let { "（$it）" }.orEmpty()
                 return LoginSubmitResult(
                     success = false,
-                    message = "站点要求输入图形验证码，请填写后重试$diagSuffix",
+                    message = "站点要求输入图形验证码$diagSuffix",
                     requireCaptcha = true,
                     captchaImageBytes = probe.captchaImageBytes,
                 )
@@ -276,12 +322,154 @@ class T66yAuthClient(
         cookieJar.clearSiteCookies()
     }
 
+    private fun isValidImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 32) return false
+        val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+            ?: return false
+        bmp.recycle()
+        return true
+    }
+
     /**
-     * 使用 Jsoup 从登录页 HTML 中真实提取验证码 `<img>` URL：
-     * 1. 优先匹配 `src` 包含 `ck.php` / `code` / `captcha` / `seccode` 的 `<img>`；
-     * 2. 其次查找位于 `input[name=gdcode]` 同行/父容器附近的 `<img>`；
-     * 3. 自动补全为当前域名完整 URL。
+     * 同源离屏 WebView 兜底：加载 `${baseUrl}/login.php`，等待图片加载完毕后通过同源 Canvas 提取验证码像素，
+     * 同时把 WebView 会话 Cookie 回写至 PersistentCookieJar，保证提交验证码时会话一致。
      */
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun fetchCaptchaViaWebView(loginUrl: String): ByteArray? {
+        var webView: WebView? = null
+        return try {
+            withTimeoutOrNull(8_000L) {
+                val pageFinished = CompletableDeferred<Unit>()
+                withContext(Dispatchers.Main) {
+                    val wv = WebView(appContext)
+                    webView = wv
+                    wv.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        loadsImagesAutomatically = true
+                        blockNetworkImage = false
+                        cacheMode = WebSettings.LOAD_NO_CACHE
+                        userAgentString = NetworkClientFactory.DESKTOP_CHROME_UA
+                    }
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                            if (!pageFinished.isCompleted) pageFinished.complete(Unit)
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true && !pageFinished.isCompleted) {
+                                pageFinished.complete(Unit)
+                            }
+                        }
+                    }
+                    wv.loadUrl(loginUrl)
+                }
+
+                pageFinished.await()
+                delay(900L)
+
+                val wv = webView ?: return@withTimeoutOrNull null
+                val dataUrl = evaluateJsString(
+                    wv,
+                    """
+                    (function(){
+                      var imgs = Array.from(document.querySelectorAll('img'));
+                      var target = imgs.find(function(img){
+                        var s = (img.getAttribute('src') || img.src || '').toLowerCase();
+                        return s.indexOf('ck.php') >= 0 || s.indexOf('seccode') >= 0 || s.indexOf('captcha') >= 0 || s.indexOf('code') >= 0;
+                      });
+                      if (!target || !target.complete || target.naturalWidth <= 0) return '';
+                      try {
+                        var canvas = document.createElement('canvas');
+                        canvas.width = target.naturalWidth;
+                        canvas.height = target.naturalHeight;
+                        var ctx = canvas.getContext('2d');
+                        ctx.drawImage(target, 0, 0);
+                        return canvas.toDataURL('image/png');
+                      } catch (e) {
+                        return '';
+                      }
+                    })();
+                    """.trimIndent(),
+                )
+
+                val wvCookie = runCatching { CookieManager.getInstance().getCookie(loginUrl) }.getOrNull()
+                if (!wvCookie.isNullOrBlank()) {
+                    val host = loginUrl.toHttpUrlOrNull()?.host ?: "t66y.com"
+                    // 同步 WebView 会话 Cookie（不覆盖已登录用户名，只静默更新会话键值）
+                    syncWebViewSessionCookies(wvCookie, host)
+                }
+
+                val prefix = "base64,"
+                val idx = dataUrl.indexOf(prefix)
+                if (idx >= 0) {
+                    val b64 = dataUrl.substring(idx + prefix.length)
+                    runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    webView?.apply {
+                        stopLoading()
+                        loadUrl("about:blank")
+                        clearHistory()
+                        removeAllViews()
+                        destroy()
+                    }
+                }
+                webView = null
+            }
+        }
+    }
+
+    private fun syncWebViewSessionCookies(rawCookie: String, host: String) {
+        val url = "https://$host/login.php".toHttpUrlOrNull() ?: return
+        val parsed = rawCookie.split(';').mapNotNull { part ->
+            val trimmed = part.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx <= 0) return@mapNotNull null
+            val name = trimmed.substring(0, eqIdx).trim()
+            val value = trimmed.substring(eqIdx + 1).trim()
+            if (name.isBlank() || value.isBlank()) return@mapNotNull null
+            runCatching {
+                okhttp3.Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .domain(host)
+                    .path("/")
+                    .build()
+            }.getOrNull()
+        }
+        if (parsed.isNotEmpty()) {
+            cookieJar.saveFromResponse(url, parsed)
+        }
+    }
+
+    private suspend fun evaluateJsString(webView: WebView, script: String): String {
+        val deferred = CompletableDeferred<String>()
+        withContext(Dispatchers.Main) {
+            webView.evaluateJavascript(script) { raw ->
+                val decoded = if (raw.isNullOrBlank() || raw == "null") {
+                    ""
+                } else {
+                    runCatching { JSONTokener(raw).nextValue()?.toString().orEmpty() }
+                        .getOrElse { raw.trim('"') }
+                }
+                if (!deferred.isCompleted) deferred.complete(decoded)
+            }
+        }
+        return withTimeoutOrNull(2_000L) { deferred.await() }.orEmpty()
+    }
+
     private fun extractCaptchaImageUrl(doc: Document, baseUrl: String): String? {
         val keywords = listOf("ck.php", "seccode", "captcha", "code")
         for (img in doc.select("img[src]")) {

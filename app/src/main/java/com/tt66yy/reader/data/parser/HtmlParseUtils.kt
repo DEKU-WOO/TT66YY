@@ -28,6 +28,11 @@ object HtmlParseUtils {
     /** 非法路径字符与控制字符 */
     private val unsafeFileNameCharsRegex = Regex("""[/\\:*?"<>|\r\n\t\u0000-\u001F]""")
 
+    /** 正文种子名常见中文标签前缀（如 【種子名稱】： / 种子名称:） */
+    private val torrentLabelPrefixRegex = Regex(
+        pattern = """^\s*(?:【\s*(?:種子名稱|种子名称)\s*】|(?:種子名稱|种子名称))\s*[:：]?\s*""",
+    )
+
     /**
      * 从帖子链接中提取数字 tid，兼容：
      * - `htm_data/2604/8/7538186.html`
@@ -207,10 +212,18 @@ object HtmlParseUtils {
     }
 
     /**
-     * 预处理 BT 种子安全文件名（供阶段四自动下载重命名与飞牛 WebDAV 归档直接复用）：
-     * - 清洗安卓与 NAS 非法路径字符 `/\:*?"<>|` 及控制符为 `_`；
-     * - 合并多余空白与连续下划线；
-     * - 截断主体长度不超过 100 字符；
+     * 剥离正文种子名称中可能混入的 `【種子名稱】：` / `种子名称:` 等中文标签前缀。
+     */
+    fun stripTorrentLabelPrefix(rawName: String?): String {
+        if (rawName.isNullOrBlank()) return ""
+        return rawName.trim().replace(torrentLabelPrefixRegex, "").trim()
+    }
+
+    /**
+     * 预处理 BT 种子安全文件名（供自动下载重命名与飞牛 WebDAV 归档直接复用）：
+     * - 优先使用完整帖子标题 [fallbackTitle]，仅当帖子标题为空时回退使用剥离标签前缀后的正文 `.torrent` 名称；
+     * - 同一帖含多条种子时自动追加 `_2`、`_3` 区分；
+     * - 仅将非法路径字符 `/\:*?"<>|` 及控制符替换为 `_`，保留完整中文片名、番号与演员名，主体总长上限 180 字符；
      * - 统一确保以 `.torrent` 结尾。
      */
     fun buildSafeTorrentFileName(
@@ -218,8 +231,11 @@ object HtmlParseUtils {
         fallbackTitle: String = "download",
         index: Int = 0,
     ): String {
-        val candidate = rawName?.trim().takeUnless { it.isNullOrBlank() }
-            ?: fallbackTitle.trim().ifBlank { "download" }
+        val cleanedTitle = stripTorrentLabelPrefix(fallbackTitle)
+        val cleanedRaw = stripTorrentLabelPrefix(rawName)
+        val candidate = cleanedTitle.ifBlank {
+            cleanedRaw.ifBlank { "download" }
+        }
 
         val withoutExt = candidate.replace(Regex("""\.torrent$""", RegexOption.IGNORE_CASE), "")
         val sanitized = withoutExt
@@ -228,11 +244,15 @@ object HtmlParseUtils {
             .replace(Regex("""_+"""), "_")
             .trim(' ', '_', '.')
 
-        val base = sanitized.ifBlank {
-            if (index == 0) "download" else "download_${index + 1}"
+        val base = sanitized.ifBlank { "download" }
+        val suffix = if (index > 0) "_${index + 1}" else ""
+        val maxBodyLen = (180 - suffix.length).coerceAtLeast(32)
+        val cappedBase = if (base.length > maxBodyLen) {
+            base.take(maxBodyLen).trimEnd(' ', '_', '.')
+        } else {
+            base
         }
-        val cappedBase = if (base.length > 100) base.take(100).trimEnd(' ', '_', '.') else base
-        return "$cappedBase.torrent"
+        return "$cappedBase$suffix.torrent"
     }
 
     /**

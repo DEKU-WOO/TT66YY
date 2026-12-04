@@ -140,6 +140,74 @@ class PersistentCookieJar(
         }
     }
 
+    data class CookieImportResult(
+        val importedCount: Int,
+        val hasWindUser: Boolean,
+        val importedNames: List<String>,
+    )
+
+    /**
+     * 解析并导入用户从浏览器复制的整串 Cookie 请求头（支持带或不带 `Cookie:` 前缀）：
+     * - 按 `;` 分割 `name=value`，跳过 `path`/`domain`/`expires`/`max-age`/`secure`/`httponly`/`samesite` 等属性；
+     * - 批量写入站内共享 Cookie 池并持久化到 DataStore，同时兼容当前激活镜像域名及 `t66y.com`；
+     * - 若包含 `winduser` 或有效键值对，自动标记为已登录状态。
+     */
+    suspend fun importRawCookieHeader(
+        rawCookie: String,
+        @Suppress("UNUSED_PARAMETER") domainHost: String = "t66y.com",
+    ): CookieImportResult {
+        val cleaned = rawCookie
+            .trim()
+            .removePrefix("Cookie:")
+            .removePrefix("cookie:")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .trim()
+        if (cleaned.isBlank()) {
+            return CookieImportResult(0, false, emptyList())
+        }
+
+        val oneYearLater = System.currentTimeMillis() + 365L * 24L * 60L * 60L * 1000L
+        val importedNames = mutableListOf<String>()
+        var hasWindUser = false
+
+        cleaned.split(';').forEach { part ->
+            val trimmed = part.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx <= 0) return@forEach
+            val name = trimmed.substring(0, eqIdx).trim()
+            val value = trimmed.substring(eqIdx + 1).trim()
+            if (name.isBlank() || value.isBlank()) return@forEach
+            if (name.lowercase() in IGNORED_COOKIE_ATTRIBUTES) return@forEach
+
+            val persisted = PersistedCookie(
+                name = name,
+                value = value,
+                path = "/",
+                expiresAt = oneYearLater,
+                secure = false,
+                httpOnly = false,
+            )
+            siteCookies[name] = persisted
+            importedNames.add(name)
+            if (name.contains("winduser", ignoreCase = true)) {
+                hasWindUser = true
+            }
+        }
+
+        if (importedNames.isNotEmpty()) {
+            settingsPreferences.saveAuthCookies(siteCookies.values.toList())
+            val label = if (hasWindUser) "Cookie登录(winduser)" else "Cookie登录(${importedNames.size}项)"
+            settingsPreferences.saveAuthUsername(label)
+        }
+
+        return CookieImportResult(
+            importedCount = importedNames.size,
+            hasWindUser = hasWindUser,
+            importedNames = importedNames,
+        )
+    }
+
     suspend fun clearSiteCookies() {
         siteCookies.clear()
         settingsPreferences.clearAuthSession()
@@ -152,5 +220,19 @@ class PersistentCookieJar(
                 settingsPreferences.saveAuthCookies(snapshot)
             }
         }
+    }
+
+    companion object {
+        private val IGNORED_COOKIE_ATTRIBUTES = setOf(
+            "path",
+            "domain",
+            "expires",
+            "max-age",
+            "secure",
+            "httponly",
+            "samesite",
+            "priority",
+            "partitioned",
+        )
     }
 }

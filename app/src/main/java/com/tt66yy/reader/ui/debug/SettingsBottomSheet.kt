@@ -54,7 +54,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +66,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.WebDavConfig
@@ -88,6 +93,7 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit,
     onSubmitLogin: (username: String, password: String, question: String, answer: String, gdcode: String) -> Unit,
     onRefreshCaptcha: () -> Unit,
+    onImportCookieLogin: (rawCookie: String) -> Unit,
     onLogout: () -> Unit,
     onTestWebDav: (WebDavConfig) -> Unit,
     onSelectRetentionDays: (Int) -> Unit,
@@ -97,7 +103,32 @@ fun SettingsBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scrollState = rememberScrollState()
-    val scope = rememberCoroutineScope()
+
+    // 阻断触底后的向上过冲与向上 Fling 透传给外层 ModalBottomSheet，彻底消除底部上划高频弹动；
+    // 保持顶部（scrollState.value == 0）向下拖动关闭弹窗（available.y > 0f）不受影响。
+    val bottomOverscrollBlocker = remember(scrollState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                return if (scrollState.value >= scrollState.maxValue && available.y < 0f) {
+                    Offset(0f, available.y)
+                } else {
+                    Offset.Zero
+                }
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                return if (scrollState.value >= scrollState.maxValue && available.y < 0f) {
+                    Velocity(0f, available.y)
+                } else {
+                    Velocity.Zero
+                }
+            }
+        }
+    }
 
     // 第一段：草榴登录输入状态
     var t66yUsername by remember { mutableStateOf(state.authSession.username) }
@@ -105,6 +136,7 @@ fun SettingsBottomSheet(
     var selectedQuestionValue by remember { mutableStateOf("0") }
     var questionAnswer by remember { mutableStateOf("") }
     var captchaInput by remember { mutableStateOf("") }
+    var rawCookieInput by remember { mutableStateOf("") }
     var questionMenuExpanded by remember { mutableStateOf(false) }
 
     // 第二段：飞牛 WebDAV 输入状态（随 DataStore 首次同步）
@@ -133,16 +165,21 @@ fun SettingsBottomSheet(
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeightDp.coerceAtLeast(320.dp))
-                .verticalScroll(scrollState)
-                .imePadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .nestedScroll(bottomOverscrollBlocker),
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .imePadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
             // ==================== 第一段：草榴登录信息 ====================
             SectionHeader(title = "1. 草榴登录信息（解锁真实单版块搜索）")
 
@@ -349,6 +386,22 @@ fun SettingsBottomSheet(
                 )
             }
 
+            // Cookie 快捷粘贴登录（绕过镜像站 ck.php HTTP 500 兜底方案）
+            FocusBringIntoViewTextField(
+                value = rawCookieInput,
+                onValueChange = { rawCookieInput = it },
+                label = "Cookie 粘贴登录（从浏览器复制整串 Cookie）",
+                singleLine = false,
+                imeAction = ImeAction.Done,
+            )
+            OutlinedButton(
+                onClick = { onImportCookieLogin(rawCookieInput) },
+                enabled = !state.isLoggingIn && rawCookieInput.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("保存 Cookie 登录")
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
             // ==================== 第二段：飞牛 WebDAV 信息 ====================
@@ -549,6 +602,7 @@ fun SettingsBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
+            }
         }
     }
 }

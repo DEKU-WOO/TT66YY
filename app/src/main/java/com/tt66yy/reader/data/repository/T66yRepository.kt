@@ -307,6 +307,9 @@ class T66yRepository(
         authClient.logout()
     }
 
+    suspend fun importCookieLogin(rawCookie: String): LoginSubmitResult =
+        authClient.importCookieLogin(rawCookie)
+
     suspend fun saveAndTestWebDav(config: WebDavConfig): WebDavTestResult {
         settingsPreferences.saveWebDavConfig(config)
         return webDavClient.testConnection(config)
