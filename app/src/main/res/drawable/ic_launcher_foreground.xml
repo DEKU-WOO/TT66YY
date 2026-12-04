@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 后排左侧修长草叶（深紫 -> 亮紫） -->
+    <path android:pathData="M48.5,79.0 C44.5,64.0 39.0,49.5 34.0,36.5 C32.8,33.4 36.2,31.2 38.4,34.0 C45.0,43.0 50.8,59.0 54.0,79.0 C54.3,80.8 49.0,80.8 48.5,79.0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="35.0"
+                android:startY="34.0"
+                android:endX="52.0"
+                android:endY="80.0"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#9333EA" />
+                <item android:offset="1.0" android:color="#581C87" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 后排右侧修长草叶（深紫 -> 亮紫） -->
+    <path android:pathData="M56.5,79.0 C59.8,61.0 64.8,45.5 71.0,35.8 C73.0,32.7 76.6,34.8 75.2,38.0 C70.2,49.5 65.2,63.5 62.0,79.0 C61.5,80.8 56.2,80.8 56.5,79.0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="74.0"
+                android:startY="35.0"
+                android:endX="58.0"
+                android:endY="80.0"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#9333EA" />
+                <item android:offset="1.0" android:color="#581C87" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 中央主草叶（浅紫 -> 亮紫 -> 深紫，微弧舒展） -->
+    <path android:pathData="M50.5,79.5 C49.5,61.0 50.5,43.0 54.2,27.8 C55.0,24.5 59.0,25.2 58.8,28.8 C58.0,44.5 57.5,61.5 58.0,79.5 C58.0,81.4 50.6,81.4 50.5,79.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="56.0"
+                android:startY="26.0"
+                android:endX="54.0"
+                android:endY="81.0"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#C084FC" />
+                <item android:offset="0.55" android:color="#9333EA" />
+                <item android:offset="1.0" android:color="#581C87" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 前排左侧舒展短叶（浅紫 -> 亮紫，通透层次） -->
+    <path android:pathData="M45.5,79.5 C39.0,68.5 32.5,58.5 27.5,50.5 C25.6,47.5 29.0,44.6 31.8,47.2 C39.5,54.2 46.5,64.8 52.0,79.2 C52.8,81.2 46.6,81.4 45.5,79.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="28.0"
+                android:startY="47.0"
+                android:endX="50.0"
+                android:endY="80.5"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#C084FC" />
+                <item android:offset="0.7" android:color="#9333EA" />
+                <item android:offset="1.0" android:color="#581C87" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 前排右侧舒展短叶（浅紫 -> 亮紫 -> 深紫，与中叶形成前后遮挡） -->
+    <path android:pathData="M56.5,79.2 C62.2,65.5 69.2,55.2 76.8,48.5 C79.5,46.0 82.8,48.8 80.8,51.8 C75.5,59.8 69.0,69.2 63.0,79.5 C61.8,81.4 55.6,81.2 56.5,79.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="80.0"
+                android:startY="48.0"
+                android:endX="58.0"
+                android:endY="80.5"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#C084FC" />
+                <item android:offset="0.65" android:color="#9333EA" />
+                <item android:offset="1.0" android:color="#581C87" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+</vector>
