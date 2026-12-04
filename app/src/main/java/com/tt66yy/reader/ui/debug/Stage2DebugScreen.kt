@@ -92,6 +92,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1135,7 +1136,7 @@ private fun ThreadDetailDebugView(
                         }
                     }
 
-                    // 文学/技术只看楼主正文（模态二：16.sp / 21.sp 紧致舒适阅读 + 6.dp 段间距 + 分段渲染支持无缝滚底续载）
+                    // 文学/技术只看楼主正文（模态二：16.sp / 23.sp + 首行缩进两字符 32.sp + 6.dp 段间距）
                     if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
                         item {
                             Text(
@@ -1145,15 +1146,23 @@ private fun ThreadDetailDebugView(
                             )
                         }
                         itemsIndexed(detail.paragraphs) { _, paragraph ->
-                            Text(
-                                text = paragraph,
-                                fontSize = 16.sp,
-                                lineHeight = 21.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 4.dp),
-                            )
+                            val cleanParagraph = paragraph.trimStart {
+                                it.isWhitespace() || it == '\u3000' || it == '\u00A0'
+                            }
+                            if (cleanParagraph.isNotEmpty()) {
+                                Text(
+                                    text = cleanParagraph,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = 16.sp,
+                                        lineHeight = 23.sp,
+                                        textIndent = TextIndent(firstLine = 32.sp),
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                )
+                            }
                         }
                         item {
                             if (isLoadingMoreAuthorPages) {
