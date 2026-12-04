@@ -186,15 +186,17 @@ class T66yAuthClient(
                 message = "未解析到有效 Cookie 键值对，请确认格式为 name=value; name2=value2",
             )
         }
+        val keyList = PersistentCookieJar.prioritizeDisplayCookieNames(res.importedNames, maxCount = 6)
+            .joinToString(", ")
         val extra = if (res.hasWindUser) {
-            "已识别登录凭证 winduser，单版块搜索已立即可用"
+            "生效键名：$keyList（跨镜像共享已启用，单版块搜索立即可用）"
         } else {
-            "已导入 ${res.importedCount} 项 Cookie（未检测到 winduser，如搜索仍提示未登录请确认已复制登录后的完整 Cookie）"
+            "已导入 ${res.importedCount} 项（$keyList；未检测到 winduser，如搜索仍提示未登录请确认已复制登录后的完整 Cookie）"
         }
         return LoginSubmitResult(
             success = true,
             message = "Cookie 导入成功：$extra",
-            username = if (res.hasWindUser) "Cookie登录(winduser)" else "Cookie登录(${res.importedCount}项)",
+            username = "Cookie ($keyList)",
         )
     }
 

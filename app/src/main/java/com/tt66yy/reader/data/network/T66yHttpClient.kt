@@ -292,6 +292,11 @@ class T66yHttpClient(
                     .replace(Regex("\\s+"), " ")
                     .trim()
                     .take(400)
+                val sentCookieNames = runCatching {
+                    client.cookieJar.loadForRequest(response.request.url)
+                        .map { it.name }
+                        .distinct()
+                }.getOrDefault(emptyList())
 
                 val diagnostics = NetworkDiagnostics(
                     requestUrl = originalUrl,
@@ -303,6 +308,7 @@ class T66yHttpClient(
                     contentLengthBytes = rawBytes.size,
                     htmlSnippet = snippet,
                     errorMessage = if (response.isSuccessful) null else "HTTP ${response.code} ${response.message}",
+                    sentCookieNames = sentCookieNames,
                 )
                 HtmlFetchResult(
                     html = decoded.text,

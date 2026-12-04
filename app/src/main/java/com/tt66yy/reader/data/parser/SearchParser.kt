@@ -49,13 +49,14 @@ class SearchParser(
 
         val baseUrl = httpClient.activeBaseUrl
         val searchUrl = httpClient.buildUrl("search.php", baseUrl)
+        val boardReferer = httpClient.buildUrl("thread0806.php?fid=$fid", baseUrl)
 
         val fetch = if (safePage > 1 && !sid.isNullOrBlank()) {
             val pageUrl = httpClient.buildUrl(
                 "search.php?step=3&sid=$sid&page=$safePage&orderway=postdate&asc=desc",
                 baseUrl,
             )
-            httpClient.getHtml(pageUrl, referer = searchUrl)
+            httpClient.getHtml(pageUrl, referer = boardReferer)
         } else {
             // 草榴当前全站采用 UTF-8 编码，默认使用 UTF-8 提交表单参数
             val formFields = linkedMapOf(
@@ -73,7 +74,7 @@ class SearchParser(
                 url = searchUrl,
                 formFields = formFields,
                 formCharset = StandardCharsets.UTF_8,
-                referer = searchUrl,
+                referer = boardReferer,
             )
             if (postResult.isSuccessful && postResult.html.isNotBlank()) {
                 postResult
@@ -83,7 +84,7 @@ class SearchParser(
                     "search.php?step=2&keyword=$encodedKw&method=OR&sch_area=0&f_fid=$fid&fid=$fid&sch_time=all&orderway=postdate&asc=desc&page=$safePage",
                     baseUrl,
                 )
-                httpClient.getHtml(getUrl, referer = searchUrl)
+                httpClient.getHtml(getUrl, referer = boardReferer)
             }
         }
 

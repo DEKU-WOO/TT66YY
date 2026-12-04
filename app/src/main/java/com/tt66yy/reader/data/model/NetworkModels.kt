@@ -16,6 +16,8 @@ data class NetworkDiagnostics(
     val errorMessage: String? = null,
     /** 若本次请求触发了 403/超时 自动故障转移，记录切换说明 */
     val failoverNotice: String? = null,
+    /** 本次请求实际随 CookieJar 发出的 Cookie 键名列表（供诊断核对登录态） */
+    val sentCookieNames: List<String> = emptyList(),
 )
 
 /**

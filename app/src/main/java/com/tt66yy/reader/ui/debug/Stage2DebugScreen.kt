@@ -943,6 +943,14 @@ private fun BoardSearchDebugPane(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (d.sentCookieNames.isNotEmpty()) {
+                Text(
+                    text = "Cookies: ${d.sentCookieNames.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
 
             if (!result.siteNotice.isNullOrBlank()) {
                 Surface(
@@ -1497,6 +1505,9 @@ private fun CollapsibleDiagnosticsCard(diagnostics: NetworkDiagnostics) {
                     appendLine("Charset:     ${diagnostics.detectedCharset} (${diagnostics.charsetSource})")
                     appendLine("Duration:    fetch=${diagnostics.fetchDurationMs}ms, parse=${diagnostics.parseDurationMs}ms")
                     appendLine("Body Size:   ${diagnostics.contentLengthBytes} bytes")
+                    if (diagnostics.sentCookieNames.isNotEmpty()) {
+                        appendLine("Cookies:     ${diagnostics.sentCookieNames.joinToString(", ")}")
+                    }
                     if (!diagnostics.failoverNotice.isNullOrBlank()) {
                         appendLine("Failover:    ${diagnostics.failoverNotice}")
                     }

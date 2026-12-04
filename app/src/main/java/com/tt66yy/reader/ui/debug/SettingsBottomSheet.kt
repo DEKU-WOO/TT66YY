@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.WebDavConfig
+import com.tt66yy.reader.data.network.PersistentCookieJar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -184,6 +185,15 @@ fun SettingsBottomSheet(
             SectionHeader(title = "1. 草榴登录信息（解锁真实单版块搜索）")
 
             if (state.authSession.isLoggedIn) {
+                val activeKeys = PersistentCookieJar.prioritizeDisplayCookieNames(
+                    state.authSession.activeCookieNames,
+                    maxCount = 5,
+                )
+                val statusLabel = when {
+                    activeKeys.isNotEmpty() -> "已登录：Cookie (${activeKeys.joinToString(", ")})"
+                    state.authSession.username.isNotBlank() -> "已登录：${state.authSession.username}"
+                    else -> "已登录：Cookie 会话有效"
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
@@ -197,11 +207,13 @@ fun SettingsBottomSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "已登录：${state.authSession.username.ifBlank { "Cookie 会话有效" }}",
+                            text = statusLabel,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         OutlinedButton(
                             onClick = onLogout,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),

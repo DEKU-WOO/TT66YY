@@ -61,6 +61,7 @@ data class CachePolicyConfig(
 data class AuthSessionState(
     val username: String = "",
     val isLoggedIn: Boolean = false,
+    val activeCookieNames: List<String> = emptyList(),
 )
 
 /**
@@ -101,10 +102,15 @@ class SettingsPreferences(
     val authSessionFlow: Flow<AuthSessionState> = context.settingsDataStore.data.map { prefs ->
         val username = prefs[Keys.AUTH_USERNAME].orEmpty()
         val cookies = decodeCookies(prefs[Keys.AUTH_COOKIES_JSON])
-        val hasLoginCookie = cookies.any { it.name.contains("winduser", ignoreCase = true) }
+        val cookieNames = cookies.map { it.name }.distinct()
+        val hasLoginCookie = cookieNames.any {
+            it.contains("winduser", ignoreCase = true) ||
+                it.contains("groupid", ignoreCase = true)
+        }
         AuthSessionState(
             username = username,
             isLoggedIn = username.isNotBlank() || hasLoginCookie,
+            activeCookieNames = cookieNames,
         )
     }
 

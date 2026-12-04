@@ -6,16 +6,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 持久化登录态 CookieJar：
- * - 站内登录态 Cookie（如 `winduser` 等）持久化至 DataStore，并在主站与所有动态镜像域名间自动共享；
- * - 外部非站点域名仅按 host 内存级保存；
- * - 对所有站点域名默认注入 `ismobile=no`，确保服务端稳定返回桌面版 PHPWind HTML。
+ * 全镜像域通用持久化登录态 CookieJar：
+ * - 持久化存储的全局登录 Cookie 键值对（如 `227c9_winduser`、`227c9_groupid`、`PHPSESSID` 等）
+ *   不再死锁在单一 host 下，而是在 `loadForRequest(url)` 时动态绑定当前请求的 `url.host`（`.domain(url.host).path("/")`），
+ *   确保在主站 `t66y.com` 及任何动态抓取的 `cf.*` 镜像域名上都能无缝共享登录态；
+ * - 默认注入 `ismobile=no`，确保服务端稳定返回桌面版 PHPWind HTML。
  */
 class PersistentCookieJar(
     private val settingsPreferences: SettingsPreferences,
@@ -23,8 +26,9 @@ class PersistentCookieJar(
 ) : CookieJar {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val loadedFromDisk = AtomicBoolean(false)
 
-    /** 站内共享 Cookie（key = cookie name） */
+    /** 全站主域与所有动态镜像共享的持久化 Cookie 池（key = cookie name） */
     private val siteCookies = ConcurrentHashMap<String, PersistedCookie>()
 
     /** 非站内域名的临时内存 Cookie（key = host） */
@@ -32,36 +36,48 @@ class PersistentCookieJar(
 
     init {
         scope.launch {
-            val saved = settingsPreferences.loadAuthCookies()
+            ensureLoaded()
+        }
+    }
+
+    private fun ensureLoaded() {
+        if (loadedFromDisk.compareAndSet(false, true)) {
+            val saved = runCatching {
+                runBlocking { settingsPreferences.loadAuthCookies() }
+            }.getOrDefault(emptyList())
             val now = System.currentTimeMillis()
-            saved.filter { it.expiresAt > now }.forEach { pc ->
-                siteCookies[pc.name] = pc
+            saved.filter { it.expiresAt > now && isValidCookieName(it.name) }.forEach { pc ->
+                siteCookies.putIfAbsent(pc.name, pc)
             }
         }
     }
 
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
+        ensureLoaded()
         val host = url.host.lowercase()
         val now = System.currentTimeMillis()
 
         if (isSiteHost(host)) {
             var changed = false
             for (c in cookies) {
+                if (!isValidCookieName(c.name)) continue
                 if (c.expiresAt <= now || c.value.equals("deleted", ignoreCase = true)) {
                     if (siteCookies.remove(c.name) != null) {
                         changed = true
                     }
                 } else {
+                    val cleanVal = sanitizeCookieValue(c.value)
+                    if (cleanVal.isEmpty()) continue
                     val persisted = PersistedCookie(
-                        name = c.name,
-                        value = c.value,
-                        path = c.path.ifBlank { "/" },
+                        name = c.name.trim(),
+                        value = cleanVal,
+                        path = "/",
                         expiresAt = c.expiresAt,
-                        secure = c.secure,
+                        secure = false,
                         httpOnly = c.httpOnly,
                     )
-                    siteCookies[c.name] = persisted
+                    siteCookies[persisted.name] = persisted
                     changed = true
                 }
             }
@@ -82,6 +98,7 @@ class PersistentCookieJar(
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        ensureLoaded()
         val host = url.host.lowercase()
         val now = System.currentTimeMillis()
         val result = mutableListOf<Cookie>()
@@ -92,15 +109,21 @@ class PersistentCookieJar(
                 if (pc.expiresAt <= now) {
                     expiredNames.add(name)
                 } else {
-                    val builder = Cookie.Builder()
-                        .name(pc.name)
-                        .value(pc.value)
-                        .domain(host)
-                        .path(pc.path.ifBlank { "/" })
-                        .expiresAt(pc.expiresAt)
-                    if (pc.secure && url.isHttps) builder.secure()
-                    if (pc.httpOnly) builder.httpOnly()
-                    result.add(builder.build())
+                    val built = runCatching {
+                        Cookie.Builder()
+                            .name(pc.name)
+                            .value(sanitizeCookieValue(pc.value))
+                            .domain(host)
+                            .path("/")
+                            .expiresAt(pc.expiresAt)
+                            .apply {
+                                if (pc.httpOnly) httpOnly()
+                            }
+                            .build()
+                    }.getOrNull()
+                    if (built != null) {
+                        result.add(built)
+                    }
                 }
             }
             if (expiredNames.isNotEmpty()) {
@@ -131,11 +154,13 @@ class PersistentCookieJar(
     }
 
     fun hasLoginAuthCookie(): Boolean {
+        ensureLoaded()
         val now = System.currentTimeMillis()
         return siteCookies.values.any {
             it.expiresAt > now &&
                 it.value.isNotBlank() &&
                 (it.name.contains("winduser", ignoreCase = true) ||
+                    it.name.contains("groupid", ignoreCase = true) ||
                     it.name.contains("ol_offset", ignoreCase = true))
         }
     }
@@ -148,18 +173,18 @@ class PersistentCookieJar(
 
     /**
      * 解析并导入用户从浏览器复制的整串 Cookie 请求头（支持带或不带 `Cookie:` 前缀）：
-     * - 按 `;` 分割 `name=value`，跳过 `path`/`domain`/`expires`/`max-age`/`secure`/`httponly`/`samesite` 等属性；
-     * - 批量写入站内共享 Cookie 池并持久化到 DataStore，同时兼容当前激活镜像域名及 `t66y.com`；
-     * - 若包含 `winduser` 或有效键值对，自动标记为已登录状态。
+     * - 去除开头可能误带入的 `Cookie:`（忽略大小写），替换 `\r`/`\n` 为空格，按 `;` 拆分后逐段 `trim()`；
+     * - 过滤 `path`/`domain`/`expires`/`max-age`/`secure`/`httponly`/`samesite` 等属性关键词；
+     * - 校验 `name` 非空且不含空白/控制字符，清洗 `value` 首尾空白与控制字符，写入全镜像通用持久化 Cookie 池。
      */
     suspend fun importRawCookieHeader(
         rawCookie: String,
         @Suppress("UNUSED_PARAMETER") domainHost: String = "t66y.com",
     ): CookieImportResult {
+        ensureLoaded()
         val cleaned = rawCookie
             .trim()
-            .removePrefix("Cookie:")
-            .removePrefix("cookie:")
+            .replace(Regex("""^cookie\s*:\s*""", RegexOption.IGNORE_CASE), "")
             .replace("\r", " ")
             .replace("\n", " ")
             .trim()
@@ -175,10 +200,23 @@ class PersistentCookieJar(
             val trimmed = part.trim()
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx <= 0) return@forEach
+
             val name = trimmed.substring(0, eqIdx).trim()
-            val value = trimmed.substring(eqIdx + 1).trim()
-            if (name.isBlank() || value.isBlank()) return@forEach
+            val value = sanitizeCookieValue(trimmed.substring(eqIdx + 1))
+            if (!isValidCookieName(name) || value.isBlank()) return@forEach
             if (name.lowercase() in IGNORED_COOKIE_ATTRIBUTES) return@forEach
+
+            // 用 OkHttp Cookie.Builder 预校验合法性，确保后续每次 loadForRequest 100% 可注入
+            val validCheck = runCatching {
+                Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .domain("t66y.com")
+                    .path("/")
+                    .expiresAt(oneYearLater)
+                    .build()
+            }.isSuccess
+            if (!validCheck) return@forEach
 
             val persisted = PersistedCookie(
                 name = name,
@@ -195,16 +233,17 @@ class PersistentCookieJar(
             }
         }
 
-        if (importedNames.isNotEmpty()) {
+        val distinctNames = importedNames.distinct()
+        if (distinctNames.isNotEmpty()) {
             settingsPreferences.saveAuthCookies(siteCookies.values.toList())
-            val label = if (hasWindUser) "Cookie登录(winduser)" else "Cookie登录(${importedNames.size}项)"
-            settingsPreferences.saveAuthUsername(label)
+            val previewKeys = prioritizeDisplayCookieNames(siteCookies.keys.toList()).joinToString(", ")
+            settingsPreferences.saveAuthUsername("Cookie ($previewKeys)")
         }
 
         return CookieImportResult(
-            importedCount = importedNames.size,
+            importedCount = distinctNames.size,
             hasWindUser = hasWindUser,
-            importedNames = importedNames,
+            importedNames = distinctNames,
         )
     }
 
@@ -212,6 +251,14 @@ class PersistentCookieJar(
         siteCookies.clear()
         settingsPreferences.clearAuthSession()
     }
+
+    private fun isValidCookieName(name: String): Boolean {
+        if (name.isBlank()) return false
+        return name.all { ch -> ch.code in 0x21..0x7E && ch != ';' && ch != '=' }
+    }
+
+    private fun sanitizeCookieValue(raw: String): String =
+        raw.trim().filter { ch -> ch.code >= 0x20 && ch.code != 0x7F && ch != ';' }
 
     private fun persistSiteCookiesAsync() {
         val snapshot = siteCookies.values.toList()
@@ -234,5 +281,15 @@ class PersistentCookieJar(
             "priority",
             "partitioned",
         )
+
+        fun prioritizeDisplayCookieNames(names: List<String>, maxCount: Int = 4): List<String> {
+            val priority = listOf("winduser", "groupid", "phpsessid", "lastvisit")
+            val sorted = names.distinct().sortedBy { n ->
+                val lower = n.lowercase()
+                val idx = priority.indexOfFirst { lower.contains(it) }
+                if (idx >= 0) idx else priority.size
+            }
+            return sorted.take(maxCount)
+        }
     }
 }
