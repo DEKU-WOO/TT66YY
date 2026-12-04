@@ -32,6 +32,7 @@ class DomainManager(
 
     init {
         scope.launch {
+            domainPreferences.ensureMigrated()
             domainPreferences.domainStateFlow.collect { state ->
                 _domainState.value = state
             }

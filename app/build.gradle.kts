@@ -10,11 +10,12 @@ android {
     compileSdk = 37
 
     defaultConfig {
+        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         applicationId = "com.tt66yy.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-alpha01"
+        versionCode = 10 + ciRunNumber
+        versionName = "0.2.$ciRunNumber"
     }
 
     buildTypes {

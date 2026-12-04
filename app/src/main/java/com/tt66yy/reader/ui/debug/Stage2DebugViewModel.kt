@@ -39,6 +39,7 @@ data class Stage2DebugUiState(
     val subMode: DebugSubMode = DebugSubMode.BOARD_LIST,
     // 列表模式状态
     val isLoadingBoard: Boolean = false,
+    val isBoardFromMemoryCache: Boolean = false,
     val boardPageResult: BoardPageResult? = null,
     val previews: Map<String, ThreadPreview> = emptyMap(),
     // 搜索模式状态
@@ -48,6 +49,7 @@ data class Stage2DebugUiState(
     // 详情调试页状态
     val activeDetailThread: ThreadSummary? = null,
     val isLoadingDetail: Boolean = false,
+    val isLoadingMoreAuthorPages: Boolean = false,
     val threadDetail: ThreadDetail? = null,
     // 轻量提示消息
     val statusBanner: String? = null,
@@ -63,6 +65,7 @@ class Stage2DebugViewModel(
     private var previewObserveJob: Job? = null
     private var boardLoadJob: Job? = null
     private var detailLoadJob: Job? = null
+    private var loadMoreJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -70,8 +73,7 @@ class Stage2DebugViewModel(
                 _uiState.update { it.copy(domainState = domainState) }
             }
         }
-        // 启动后自动拉取默认版块第 1 页
-        loadBoardPage(board = BoardType.LITERATURE, page = 1)
+        loadBoardPage(board = BoardType.LITERATURE, page = 1, forceRefresh = false)
     }
 
     fun selectDomain(baseUrl: String) {
@@ -84,7 +86,7 @@ class Stage2DebugViewModel(
                 )
             }
             if (_uiState.value.subMode == DebugSubMode.BOARD_LIST) {
-                loadBoardPage(_uiState.value.selectedBoard, 1)
+                loadBoardPage(_uiState.value.selectedBoard, 1, forceRefresh = true)
             }
         }
     }
@@ -99,7 +101,7 @@ class Stage2DebugViewModel(
                         lastPingResult = null,
                     )
                 }
-                loadBoardPage(_uiState.value.selectedBoard, 1)
+                loadBoardPage(_uiState.value.selectedBoard, 1, forceRefresh = true)
             } else {
                 _uiState.update { it.copy(statusBanner = "域名格式无效，请输入如 ce.xxx.info 或 https://...") }
             }
@@ -144,57 +146,92 @@ class Stage2DebugViewModel(
         }
     }
 
+    /**
+     * 切换版块时自动清空搜索词、清空上次搜索结果并切回「版块列表」模式，防止跨版块串状态。
+     */
     fun selectBoard(board: BoardType) {
         _uiState.update {
             it.copy(
                 selectedBoard = board,
-                searchResult = if (it.selectedBoard != board) null else it.searchResult,
+                subMode = DebugSubMode.BOARD_LIST,
+                searchKeyword = "",
+                searchResult = null,
+                isSearching = false,
             )
         }
-        if (_uiState.value.subMode == DebugSubMode.BOARD_LIST) {
-            loadBoardPage(board, 1)
-        }
+        loadBoardPage(board = board, page = 1, forceRefresh = false)
     }
 
     fun switchSubMode(mode: DebugSubMode) {
         _uiState.update { it.copy(subMode = mode) }
         if (mode == DebugSubMode.BOARD_LIST && _uiState.value.boardPageResult == null) {
-            loadBoardPage(_uiState.value.selectedBoard, 1)
+            loadBoardPage(_uiState.value.selectedBoard, 1, forceRefresh = false)
         }
     }
 
-    fun loadBoardPage(board: BoardType = _uiState.value.selectedBoard, page: Int = 1) {
+    fun loadBoardPage(
+        board: BoardType = _uiState.value.selectedBoard,
+        page: Int = 1,
+        forceRefresh: Boolean = false,
+    ) {
         boardLoadJob?.cancel()
         previewObserveJob?.cancel()
         repository.cancelPreviewPrefetch()
+
+        // SWR 内存缓存：未强制刷新且命中 5 分钟内缓存时，0ms 同步渲染不转进度条
+        if (!forceRefresh) {
+            val cached = repository.getCachedBoardPage(board, page)
+            if (cached != null) {
+                _uiState.update {
+                    it.copy(
+                        selectedBoard = board,
+                        isLoadingBoard = false,
+                        isBoardFromMemoryCache = true,
+                        boardPageResult = cached,
+                        statusBanner = null,
+                    )
+                }
+                bindPreviewsAndPrefetch(cached.threads)
+                return
+            }
+        }
 
         boardLoadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     selectedBoard = board,
                     isLoadingBoard = true,
+                    isBoardFromMemoryCache = false,
                     statusBanner = null,
                 )
             }
-            val result = repository.fetchBoardPage(board = board, page = page)
+            val result = repository.fetchBoardPage(
+                board = board,
+                page = page,
+                forceRefresh = forceRefresh,
+            )
             _uiState.update {
                 it.copy(
                     isLoadingBoard = false,
+                    isBoardFromMemoryCache = false,
                     boardPageResult = result,
                     previews = emptyMap(),
                     statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
                 )
             }
+            bindPreviewsAndPrefetch(result.threads)
+        }
+    }
 
-            val tids = result.threads.map { it.tid }
-            if (tids.isNotEmpty()) {
-                previewObserveJob = launch {
-                    repository.observePreviews(tids).collect { previewMap ->
-                        _uiState.update { it.copy(previews = previewMap) }
-                    }
+    private fun bindPreviewsAndPrefetch(threads: List<ThreadSummary>) {
+        val tids = threads.map { it.tid }
+        if (tids.isNotEmpty()) {
+            previewObserveJob = viewModelScope.launch {
+                repository.observePreviews(tids).collect { previewMap ->
+                    _uiState.update { it.copy(previews = previewMap) }
                 }
-                repository.schedulePreviewPrefetch(result.threads)
             }
+            repository.schedulePreviewPrefetch(threads)
         }
     }
 
@@ -233,6 +270,7 @@ class Stage2DebugViewModel(
                 it.copy(
                     isSearching = false,
                     searchResult = result,
+                    statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
                 )
             }
         }
@@ -240,11 +278,13 @@ class Stage2DebugViewModel(
 
     fun openThreadDetail(thread: ThreadSummary) {
         detailLoadJob?.cancel()
+        loadMoreJob?.cancel()
         detailLoadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     activeDetailThread = thread,
                     isLoadingDetail = true,
+                    isLoadingMoreAuthorPages = false,
                     threadDetail = null,
                 )
             }
@@ -253,6 +293,26 @@ class Stage2DebugViewModel(
                 it.copy(
                     isLoadingDetail = false,
                     threadDetail = detail,
+                    statusBanner = detail.diagnostics.failoverNotice ?: it.statusBanner,
+                )
+            }
+        }
+    }
+
+    fun loadMoreAuthorPages() {
+        val currentDetail = _uiState.value.threadDetail ?: return
+        if (_uiState.value.isLoadingMoreAuthorPages || !currentDetail.hasMoreAuthorPages) return
+
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreAuthorPages = true) }
+            val updated = repository.loadMoreAuthorPages(currentDetail, maxBatchPages = 5)
+            val addedFloors = (updated.authorFloorCount - currentDetail.authorFloorCount).coerceAtLeast(0)
+            _uiState.update {
+                it.copy(
+                    isLoadingMoreAuthorPages = false,
+                    threadDetail = updated,
+                    statusBanner = "已续载至第 ${updated.loadedAuthorPages}/${updated.totalAuthorPages} 页（新增 $addedFloors 个楼主楼层）",
                 )
             }
         }
@@ -260,10 +320,12 @@ class Stage2DebugViewModel(
 
     fun closeThreadDetail() {
         detailLoadJob?.cancel()
+        loadMoreJob?.cancel()
         _uiState.update {
             it.copy(
                 activeDetailThread = null,
                 isLoadingDetail = false,
+                isLoadingMoreAuthorPages = false,
                 threadDetail = null,
             )
         }

@@ -18,9 +18,15 @@ import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 统一数据仓库：封装域名管理、镜像发现、测速、版块列表、预览预取缓存、三模态详情及单版块搜索。
+ * 统一数据仓库：
+ * - 域名管理、镜像发现、测速；
+ * - 版块列表 SWR 内存缓存（5 分钟内切版块/切回已看页 0ms 秒开）；
+ * - 列表后台低并发预览预取与 Room 缓存；
+ * - 三模态帖子详情解析与只看楼主按需续载（每次最多 5 页）；
+ * - 单版块 UTF-8 搜索。
  */
 class T66yRepository(
     private val domainManager: DomainManager,
@@ -31,11 +37,28 @@ class T66yRepository(
     private val searchParser: SearchParser,
     private val previewPrefetchManager: PreviewPrefetchManager,
 ) {
+    private data class CachedBoardPage(
+        val result: BoardPageResult,
+        val cachedAtMs: Long,
+    )
+
+    private val boardPageCache = ConcurrentHashMap<String, CachedBoardPage>()
+
     val domainState: StateFlow<DomainState> = domainManager.domainState
 
-    suspend fun switchDomain(rawUrl: String): String = domainManager.switchBaseUrl(rawUrl)
+    suspend fun switchDomain(rawUrl: String): String {
+        val switched = domainManager.switchBaseUrl(rawUrl)
+        boardPageCache.clear()
+        return switched
+    }
 
-    suspend fun addCustomDomain(rawUrl: String): String? = domainManager.addCustomDomain(rawUrl)
+    suspend fun addCustomDomain(rawUrl: String): String? {
+        val added = domainManager.addCustomDomain(rawUrl)
+        if (added != null) {
+            boardPageCache.clear()
+        }
+        return added
+    }
 
     suspend fun pingCurrentDomain(): DomainPingResult =
         httpClient.pingDomain(domainManager.currentBaseUrl)
@@ -51,8 +74,38 @@ class T66yRepository(
         return result
     }
 
-    suspend fun fetchBoardPage(board: BoardType, page: Int = 1): BoardPageResult =
-        boardParser.fetchBoardPage(board = board, page = page)
+    /**
+     * 同步读取未过期的版块列表内存缓存（命中则 0ms 秒开）。
+     */
+    fun getCachedBoardPage(board: BoardType, page: Int = 1): BoardPageResult? {
+        val key = buildBoardCacheKey(domainManager.currentBaseUrl, board.fid, page)
+        val cached = boardPageCache[key] ?: return null
+        val isFresh = (System.currentTimeMillis() - cached.cachedAtMs) <= BOARD_CACHE_TTL_MS
+        return if (isFresh) cached.result else {
+            boardPageCache.remove(key)
+            null
+        }
+    }
+
+    suspend fun fetchBoardPage(
+        board: BoardType,
+        page: Int = 1,
+        forceRefresh: Boolean = false,
+    ): BoardPageResult {
+        if (!forceRefresh) {
+            getCachedBoardPage(board, page)?.let { return it }
+        }
+        val fresh = boardParser.fetchBoardPage(board = board, page = page)
+        if (fresh.threads.isNotEmpty()) {
+            val effectiveBase = domainManager.currentBaseUrl
+            val key = buildBoardCacheKey(effectiveBase, board.fid, page)
+            boardPageCache[key] = CachedBoardPage(
+                result = fresh,
+                cachedAtMs = System.currentTimeMillis(),
+            )
+        }
+        return fresh
+    }
 
     suspend fun fetchBoardTodayCounts(): List<BoardTodayCount> =
         boardParser.fetchBoardTodayCounts()
@@ -78,9 +131,18 @@ class T66yRepository(
             relativeUrl = thread.relativeUrl,
             fallbackTitle = thread.title,
             fallbackAuthor = thread.author,
+            fallbackReplyCount = thread.replyCount,
             cachedAuthorUid = cachedUid,
         )
     }
+
+    suspend fun loadMoreAuthorPages(
+        detail: ThreadDetail,
+        maxBatchPages: Int = ThreadDetailParser.DEFAULT_BATCH_PAGES,
+    ): ThreadDetail = threadDetailParser.loadMoreAuthorPages(
+        detail = detail,
+        maxBatchPages = maxBatchPages,
+    )
 
     suspend fun searchInBoard(
         fid: Int,
@@ -93,4 +155,11 @@ class T66yRepository(
         page = page,
         sid = sid,
     )
+
+    private fun buildBoardCacheKey(baseUrl: String, fid: Int, page: Int): String =
+        "${baseUrl.trimEnd('/').lowercase()}|$fid|$page"
+
+    companion object {
+        private const val BOARD_CACHE_TTL_MS = 5L * 60L * 1000L // 5 分钟内存缓存
+    }
 }

@@ -83,6 +83,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
@@ -128,10 +130,12 @@ fun Stage2DebugScreen(
         ThreadDetailDebugView(
             thread = uiState.activeDetailThread!!,
             isLoading = uiState.isLoadingDetail,
+            isLoadingMoreAuthorPages = uiState.isLoadingMoreAuthorPages,
             detail = uiState.threadDetail,
             snackbarHostState = snackbarHostState,
             onBack = viewModel::closeThreadDetail,
             onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!) },
+            onLoadMoreAuthorPages = viewModel::loadMoreAuthorPages,
             onCopy = copyToClipboard,
         )
         return
@@ -183,17 +187,18 @@ fun Stage2DebugScreen(
                         viewModel.loadBoardPage(
                             board = uiState.selectedBoard,
                             page = uiState.boardPageResult?.currentPage ?: 1,
+                            forceRefresh = true,
                         )
                     },
                     onPrevPage = {
                         val current = uiState.boardPageResult?.currentPage ?: 1
                         if (current > 1) {
-                            viewModel.loadBoardPage(uiState.selectedBoard, current - 1)
+                            viewModel.loadBoardPage(uiState.selectedBoard, current - 1, forceRefresh = false)
                         }
                     },
                     onNextPage = {
                         val current = uiState.boardPageResult?.currentPage ?: 1
-                        viewModel.loadBoardPage(uiState.selectedBoard, current + 1)
+                        viewModel.loadBoardPage(uiState.selectedBoard, current + 1, forceRefresh = false)
                     },
                     onClearCache = viewModel::clearPreviewCache,
                     onThreadClick = viewModel::openThreadDetail,
@@ -543,8 +548,9 @@ private fun BoardListDebugPane(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val cacheTag = if (uiState.isBoardFromMemoryCache) " [内存秒开]" else ""
                         Text(
-                            text = "耗时 ${d.fetchDurationMs}+${d.parseDurationMs}ms | ${d.detectedCharset.ifBlank { "-" }}(${d.charsetSource}) | 跳过置顶 ${pageResult.skippedPinnedCount} 条 | 解析 ${pageResult.threads.size} 条 | 第 ${pageResult.currentPage}/${pageResult.totalPages} 页",
+                            text = "耗时 ${d.fetchDurationMs}+${d.parseDurationMs}ms$cacheTag | ${d.detectedCharset.ifBlank { "-" }}(${d.charsetSource}) | 跳过置顶 ${pageResult.skippedPinnedCount} 条 | 解析 ${pageResult.threads.size} 条 | 第 ${pageResult.currentPage}/${pageResult.totalPages} 页",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -708,12 +714,20 @@ private fun ThreadDebugCard(
             if (preview != null) {
                 val showImages = detailMode != DetailMode.TEXT_READER && preview.previewImages.isNotEmpty()
                 if (showImages) {
+                    val context = LocalContext.current
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         preview.previewImages.take(4).forEachIndexed { idx, imgUrl ->
+                            val thumbRequest = remember(imgUrl) {
+                                ImageRequest.Builder(context)
+                                    .data(imgUrl)
+                                    .size(320, 320)
+                                    .precision(Precision.INEXACT)
+                                    .build()
+                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -722,7 +736,7 @@ private fun ThreadDebugCard(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                             ) {
                                 AsyncImage(
-                                    model = imgUrl,
+                                    model = thumbRequest,
                                     contentDescription = "预览图 ${idx + 1}",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
@@ -854,6 +868,9 @@ private fun BoardSearchDebugPane(
                         onClick = { onThreadClick(thread) },
                     )
                 }
+                item {
+                    CollapsibleDiagnosticsCard(diagnostics = result.diagnostics)
+                }
             }
 
             if (result.threads.isNotEmpty()) {
@@ -883,10 +900,12 @@ private fun BoardSearchDebugPane(
 private fun ThreadDetailDebugView(
     thread: ThreadSummary,
     isLoading: Boolean,
+    isLoadingMoreAuthorPages: Boolean,
     detail: ThreadDetail?,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onReload: () -> Unit,
+    onLoadMoreAuthorPages: () -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
     Scaffold(
@@ -986,11 +1005,11 @@ private fun ThreadDetailDebugView(
                         }
                     }
 
-                    // 文学/技术只看楼主正文（模态二）或看图简短说明
+                    // 文学/技术只看楼主正文（模态二）或看图简短说明（去噪后为空则直接隐藏）
                     if (detail.stitchedText.isNotBlank()) {
                         item {
                             val sectionTitle = if (detail.detailMode == DetailMode.TEXT_READER) {
-                                "只看楼主无缝拼接正文（${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）"
+                                "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）"
                             } else {
                                 "楼主文字说明"
                             }
@@ -1012,6 +1031,29 @@ private fun ThreadDetailDebugView(
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(12.dp),
                                 )
+                            }
+                        }
+                    }
+
+                    // 只看楼主按需续载按钮（每次 +5 页）
+                    if (detail.detailMode == DetailMode.TEXT_READER && detail.hasMoreAuthorPages) {
+                        item {
+                            Button(
+                                onClick = onLoadMoreAuthorPages,
+                                enabled = !isLoadingMoreAuthorPages,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (isLoadingMoreAuthorPages) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("正在续载后续章节…")
+                                } else {
+                                    Text("继续加载后续章节（+5 页，当前第 ${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页）")
+                                }
                             }
                         }
                     }
@@ -1061,13 +1103,14 @@ private fun DetailMetaCard(detail: ThreadDetail) {
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "楼主: ${detail.author} | uid: ${detail.authorUid ?: "未提取"} | 时间: ${detail.postTime.ifBlank { "-" }}",
+                text = "楼主: ${detail.author} | uid(authorid): ${detail.authorUid ?: "未提取"} | Posted: ${detail.postDate.ifBlank { "-" }}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (detail.detailMode == DetailMode.TEXT_READER) {
+                val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
                 Text(
-                    text = "只看楼主页数: 已拼接 ${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页${if (detail.hasMoreAuthorPages) "（还有更多）" else ""} | 剔除引用框: ${detail.removedQuoteCount} 次",
+                    text = "通道: $modeTag | 已拼接 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页${if (detail.hasMoreAuthorPages) "，可续载" else ""}) | 剔除引用框: ${detail.removedQuoteCount} 次",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -1103,6 +1146,11 @@ private fun BtResourceDebugCard(
                 text = "#$index ${item.torrentFileName}",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "安全归档名: ${item.safeTorrentFileName}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
             )
             Text(
                 text = "rmdown: ${item.rmdownUrl}",

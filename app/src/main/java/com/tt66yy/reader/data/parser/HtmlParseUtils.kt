@@ -13,9 +13,20 @@ object HtmlParseUtils {
     private val tidReadPhpRegex = Regex("""[?&]tid=(\d+)""", RegexOption.IGNORE_CASE)
     private val uidRegex = Regex("""(?:u|profile|read)\.php\?[^"'\s>]*\buid=(\d+)""", RegexOption.IGNORE_CASE)
     private val plainUidParamRegex = Regex("""[?&]uid=(\d+)""", RegexOption.IGNORE_CASE)
+    private val scriptAuthorIdRegex = Regex("""var\s+authorid\s*=\s*(\d+)\s*;""", RegexOption.IGNORE_CASE)
+    private val authorBadgeRegex = Regex("""\s*[\[【(（]?\s*[樓楼]主\s*[\]】)）]?\s*$""")
     private val pageParamRegex = Regex("""[?&]page=(\d+)""", RegexOption.IGNORE_CASE)
     private val pageSlashRegex = Regex("""(\d+)\s*/\s*(\d+)""")
     private val redirectTargetRegex = Regex("""[?&](?:url|u|link)=([^&]+)""", RegexOption.IGNORE_CASE)
+
+    /** 管理操作日志行，如：本帖被 xxx 執行提前操作(2026-04-01) */
+    private val modActionRegex = Regex("""本帖被\s*\S+\s*[執执]?行.*?操作\([^)]*\)""")
+
+    /** 独立的点赞计数行，如：赞(10) / 讚(23) */
+    private val likeCountLineRegex = Regex("""^\s*[赞讚]\(\d+\)\s*$""")
+
+    /** 非法路径字符与控制字符 */
+    private val unsafeFileNameCharsRegex = Regex("""[/\\:*?"<>|\r\n\t\u0000-\u001F]""")
 
     /**
      * 从帖子链接中提取数字 tid，兼容：
@@ -30,7 +41,23 @@ object HtmlParseUtils {
     }
 
     /**
-     * 从元素或文档中精确提取楼主 uid。
+     * 从页面顶部 `<script>` 中精确提取 `var authorid = (\d+);`。
+     */
+    fun extractAuthorIdFromScript(html: String?): String? {
+        if (html.isNullOrBlank()) return null
+        return scriptAuthorIdRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+    }
+
+    /**
+     * 清洗层主用户名末尾可能附带的 `[樓主]` / `[楼主]` 标记。
+     */
+    fun cleanAuthorName(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.replace(authorBadgeRegex, "").trim()
+    }
+
+    /**
+     * 从元素或文档中提取楼主 uid（兜底链接匹配）。
      */
     fun extractUidFromElement(root: Element?): String? {
         if (root == null) return null
@@ -128,22 +155,23 @@ object HtmlParseUtils {
     }
 
     /**
-     * 克隆正文节点，强力剔除引用框与脚本样式，返回（清洗后的段落列表，剔除引用框数量）。
+     * 克隆正文节点，强力剔除引用框、管理操作提示、点赞按钮及脚本样式，
+     * 返回（清洗后的段落列表，剔除引用框数量）。
      */
     fun extractCleanParagraphs(container: Element?): Pair<List<String>, Int> {
         if (container == null) return emptyList<String>() to 0
         val clone = container.clone()
 
-        // 先统计并移除引用框
+        // 1. 统计并移除引用框
         val quoteSelector = "blockquote, div.blockquote, table.blockquote, h6.quote, .quote, fieldset"
         val quotes = clone.select(quoteSelector)
         val removedQuoteCount = quotes.size
         quotes.remove()
 
-        // 移除脚本、样式、广告/无关输入控件
-        clone.select("script, style, noscript, iframe, form, input, button").remove()
+        // 2. 移除版主操作提示、点赞按钮节点、脚本、样式与表单控件
+        clone.select(".tips, .tipad, script, style, noscript, iframe, form, input, button").remove()
 
-        // 将块级换行标签转为显式换行符
+        // 3. 将块级换行标签转为显式换行符
         clone.select("br").after("\\n")
         clone.select("p, div, li, tr, h1, h2, h3, h4, h5, h6").after("\\n")
 
@@ -154,14 +182,20 @@ object HtmlParseUtils {
 
         val paragraphs = rawText
             .lines()
-            .map { line -> line.replace(Regex("[ \\t]+"), " ").trim() }
-            .filter { it.isNotBlank() }
+            .map { line ->
+                line.replace(modActionRegex, "")
+                    .replace(Regex("[ \\t]+"), " ")
+                    .trim()
+            }
+            .filter { line ->
+                line.isNotBlank() && !likeCountLineRegex.matches(line)
+            }
 
         return paragraphs to removedQuoteCount
     }
 
     /**
-     * 从正文节点提取前约 50~55 字的纯文本摘要（用于列表页异步预览缓存）。
+     * 从正文节点提取前约 50~55 字的纯文本摘要（已深度去噪，用于列表页异步预览缓存）。
      */
     fun extractTextSummary(container: Element?, maxChars: Int = 52): String {
         val (paragraphs, _) = extractCleanParagraphs(container)
@@ -173,26 +207,49 @@ object HtmlParseUtils {
     }
 
     /**
+     * 预处理 BT 种子安全文件名（供阶段四自动下载重命名与飞牛 WebDAV 归档直接复用）：
+     * - 清洗安卓与 NAS 非法路径字符 `/\:*?"<>|` 及控制符为 `_`；
+     * - 合并多余空白与连续下划线；
+     * - 截断主体长度不超过 100 字符；
+     * - 统一确保以 `.torrent` 结尾。
+     */
+    fun buildSafeTorrentFileName(
+        rawName: String?,
+        fallbackTitle: String = "download",
+        index: Int = 0,
+    ): String {
+        val candidate = rawName?.trim().takeUnless { it.isNullOrBlank() }
+            ?: fallbackTitle.trim().ifBlank { "download" }
+
+        val withoutExt = candidate.replace(Regex("""\.torrent$""", RegexOption.IGNORE_CASE), "")
+        val sanitized = withoutExt
+            .replace(unsafeFileNameCharsRegex, "_")
+            .replace(Regex("""\s+"""), " ")
+            .replace(Regex("""_+"""), "_")
+            .trim(' ', '_', '.')
+
+        val base = sanitized.ifBlank {
+            if (index == 0) "download" else "download_${index + 1}"
+        }
+        val cappedBase = if (base.length > 100) base.take(100).trimEnd(' ', '_', '.') else base
+        return "$cappedBase.torrent"
+    }
+
+    /**
      * 解码被 viidii.info / redircdn 等草榴跳板包裹的外链，还原真实目标 URL。
-     * 典型形态：
-     * - `https://www.viidii.info/?http://www______rmdown______com/link______php?hash=261...&z`
-     * - `https://redircdn.com/link.php?url=https%3A%2F%2Fwww.rmdown.com%2Flink.php%3Fhash%3D...`
      */
     fun unwrapRedirectUrl(rawUrl: String): String {
         var current = rawUrl.trim()
         if (current.isBlank()) return current
 
-        // 处理 viidii / redircdn ?http...&z 形态
         val lower = current.lowercase()
         if (lower.contains("viidii") || lower.contains("redircdn") || lower.contains("redirect")) {
-            // 1. 尝试 ?url=... 参数
             redirectTargetRegex.find(current)?.groupValues?.getOrNull(1)?.let { encoded ->
                 val decoded = runCatching {
                     URLDecoder.decode(encoded, StandardCharsets.UTF_8.name())
                 }.getOrDefault(encoded)
                 current = decoded
             } ?: run {
-                // 2. 尝试 viidii.info/?http...&z 直接跟在 ? 后的目标串
                 val qIdx = current.indexOf('?')
                 if (qIdx in 0 until current.lastIndex) {
                     var payload = current.substring(qIdx + 1)
@@ -210,7 +267,6 @@ object HtmlParseUtils {
             }
         }
 
-        // 还原草榴跳板特有的 6 个下划线替换点号：______ -> .
         if (current.contains("______")) {
             current = current.replace("______", ".")
         }
@@ -227,7 +283,6 @@ object HtmlParseUtils {
         var maxPage = currentPage
         var hasNext = false
 
-        // 扫描类似 "1/128" 或 input value / 文本中的总页数
         pagesContainer.select("input[type=text], a, b, span").forEach { el ->
             val valueText = el.attr("value").ifBlank { el.text() }
             pageSlashRegex.find(valueText)?.let { match ->

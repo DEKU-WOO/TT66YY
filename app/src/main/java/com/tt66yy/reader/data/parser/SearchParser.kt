@@ -2,26 +2,26 @@ package com.tt66yy.reader.data.parser
 
 import android.os.SystemClock
 import com.tt66yy.reader.data.model.BoardType
+import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.SearchResult
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.T66yHttpClient
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
-import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
 
 /**
  * 单版块搜索解析引擎：
  * - 强制锁定单版块 fid；
  * - 强制按主题发布时间逆序排列：orderway=postdate&asc=desc；
- * - 兼容 PHPWind POST 表单编码与 sid/searchid 翻页；
- * - 优雅识别并透传站点限制提示框（未登录、搜索间隔、无结果等），绝不静默吞错。
+ * - 默认按全站当前编码 UTF-8 提交表单并支持 sid/searchid 翻页；
+ * - 深入解析 PHPWind 提示框正文单元格（跳过纯标题“提示信息”与返回按钮），完整透传站点中文原话。
  */
 class SearchParser(
     private val httpClient: T66yHttpClient,
 ) {
     private val sidRegex = Regex("""[?&](?:sid|searchid)=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE)
-    private val digitsRegex = Regex("""\d+""")
 
     suspend fun searchInBoard(
         fid: Int,
@@ -43,7 +43,7 @@ class SearchParser(
                 searchSessionId = sid,
                 threads = emptyList(),
                 siteNotice = "请输入搜索关键词",
-                diagnostics = com.tt66yy.reader.data.model.NetworkDiagnostics(),
+                diagnostics = NetworkDiagnostics(),
             )
         }
 
@@ -57,7 +57,7 @@ class SearchParser(
             )
             httpClient.getHtml(pageUrl, referer = searchUrl)
         } else {
-            // PHPWind 经典搜索接口优先按 GB18030 提交表单
+            // 草榴当前全站采用 UTF-8 编码，默认使用 UTF-8 提交表单参数
             val formFields = linkedMapOf(
                 "step" to "2",
                 "keyword" to trimmedKeyword,
@@ -72,14 +72,13 @@ class SearchParser(
             val postResult = httpClient.postFormHtml(
                 url = searchUrl,
                 formFields = formFields,
-                formCharset = Charset.forName("GB18030"),
+                formCharset = StandardCharsets.UTF_8,
                 referer = searchUrl,
             )
             if (postResult.isSuccessful && postResult.html.isNotBlank()) {
                 postResult
             } else {
-                // 必要时 GET 参数回退
-                val encodedKw = URLEncoder.encode(trimmedKeyword, "GB18030")
+                val encodedKw = URLEncoder.encode(trimmedKeyword, StandardCharsets.UTF_8.name())
                 val getUrl = httpClient.buildUrl(
                     "search.php?step=2&keyword=$encodedKw&method=OR&sch_area=0&f_fid=$fid&fid=$fid&sch_time=all&orderway=postdate&asc=desc&page=$safePage",
                     baseUrl,
@@ -181,46 +180,92 @@ class SearchParser(
     }
 
     /**
-     * 识别 PHPWind 搜索限制或空结果提示框文本。
+     * 深入解析 PHPWind 提示框真实正文（跳过纯标题“草榴社區 提示信息”与返回按钮文案），
+     * 确保返回站点拒绝或无结果的完整中文原话。
      */
-    private fun extractSiteNotice(doc: Document): String? {
-        val noticeKeywords = listOf(
-            "沒有登錄",
-            "没有登录",
-            "尚未登錄",
-            "尚未登录",
-            "搜索時間間隔",
-            "搜索时间间隔",
-            "沒有找到相關內容",
-            "没有找到相关内容",
-            "提示信息",
-            "關鍵字",
-            "关键字",
-            "權限",
-            "权限",
-            "登錄",
-            "登录",
-            "秒",
+    internal fun extractSiteNotice(doc: Document): String {
+        val cleanupButtonRegex = Regex(
+            pattern = """(?:\[\s*)?(?:點擊這裏返回|点击这里返回|返回上一[頁页]|返回首[頁页]|如果您的瀏覽器沒有自動跳轉|如果您的浏览器没有自动跳转)[^\n]*""",
         )
 
-        // 优先查找 PHPWind 经典提示面板
-        val candidates = doc.select("div.f_one, td.f_one, div.t table td, center")
-        for (el in candidates) {
-            val text = el.text().replace(Regex("\\s+"), " ").trim()
-            if (text.length in 4..260 && noticeKeywords.any { text.contains(it) }) {
-                return text
+        // 1. 优先定位表格中“提示信息”标题行的下一行正文单元格
+        val tables = doc.select("table")
+        for (table in tables) {
+            val rows = table.select("> tbody > tr, > tr")
+            val headerIdx = rows.indexOfFirst { tr ->
+                val txt = tr.text().trim()
+                txt.length <= 40 && (txt.contains("提示信息") || txt.contains("提示訊息"))
+            }
+            if (headerIdx >= 0) {
+                val messageParts = rows.drop(headerIdx + 1)
+                    .map { tr ->
+                        val clone = tr.clone()
+                        clone.select("script, style, input, button").remove()
+                        clone.text()
+                            .replace(cleanupButtonRegex, "")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                    }
+                    .filter { isMeaningfulNoticeText(it) }
+
+                if (messageParts.isNotEmpty()) {
+                    return messageParts.joinToString("\n").take(360)
+                }
             }
         }
 
-        val bodyText = doc.body()?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
-        for (keyword in noticeKeywords) {
-            val idx = bodyText.indexOf(keyword)
-            if (idx >= 0) {
-                val start = (idx - 20).coerceAtLeast(0)
-                val end = (idx + 120).coerceAtMost(bodyText.length)
-                return bodyText.substring(start, end).trim()
+        // 2. 兼容 PHPWind 常见提示框单元格：tr.f_one td / div.f_one / td.f_one
+        val noticeCells = doc.select("tr.f_one td, div.f_one, td.f_one, center")
+        for (cell in noticeCells) {
+            val clone = cell.clone()
+            clone.select("script, style, input, button").remove()
+            val cleaned = clone.text()
+                .replace(cleanupButtonRegex, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (isMeaningfulNoticeText(cleaned) && cleaned.length <= 360) {
+                return cleaned
             }
         }
-        return "未检索到匹配帖子（站点未返回额外提示）"
+
+        // 3. 兜底从正文抓取包含核心提示词的完整句子
+        val bodyText = doc.body()?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        val keywords = listOf(
+            "沒有登錄", "没有登录", "尚未登錄", "尚未登录",
+            "搜索時間間隔", "搜索时间间隔", "沒有找到相關內容", "没有找到相关内容",
+            "權限", "权限", "登錄", "登录", "關鍵字", "关键字",
+        )
+        for (kw in keywords) {
+            val idx = bodyText.indexOf(kw)
+            if (idx >= 0) {
+                val start = (idx - 30).coerceAtLeast(0)
+                val end = (idx + 140).coerceAtMost(bodyText.length)
+                val excerpt = bodyText.substring(start, end)
+                    .replace(cleanupButtonRegex, "")
+                    .trim()
+                if (isMeaningfulNoticeText(excerpt)) {
+                    return excerpt
+                }
+            }
+        }
+
+        return "未检索到匹配帖子（可展开下方原始诊断信息查看站点返回 HTML）"
+    }
+
+    private fun isMeaningfulNoticeText(text: String): Boolean {
+        if (text.length < 4) return false
+        val stripped = text.replace(Regex("""[\s\[\]【】()（）:：\-—]"""), "")
+        val pureHeaders = setOf(
+            "提示信息",
+            "提示訊息",
+            "草榴社區提示信息",
+            "草榴社区提示信息",
+            "返回上一頁",
+            "返回上一页",
+            "返回首頁",
+            "返回首页",
+        )
+        if (stripped in pureHeaders) return false
+        return true
     }
 }

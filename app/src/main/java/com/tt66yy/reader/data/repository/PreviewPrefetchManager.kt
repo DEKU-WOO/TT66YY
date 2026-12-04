@@ -181,7 +181,8 @@ class PreviewPrefetchManager(
                 val allImages = HtmlParseUtils.extractContentImages(firstContent, baseUrl)
                 val previewImages = allImages.take(MAX_PREVIEW_IMAGES)
                 val summary = HtmlParseUtils.extractTextSummary(firstContent, maxChars = 52)
-                val authorUid = HtmlParseUtils.extractUidFromElement(firstFloor)
+                val authorUid = HtmlParseUtils.extractAuthorIdFromScript(fetch.html)
+                    ?: HtmlParseUtils.extractUidFromElement(firstFloor)
                     ?: HtmlParseUtils.extractUidFromElement(doc.body())
 
                 val entity = PreviewCacheEntity(

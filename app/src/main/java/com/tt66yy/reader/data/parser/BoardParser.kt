@@ -113,6 +113,10 @@ class BoardParser(
                 continue
             }
             val summary = parseThreadRow(row, board.fid) ?: continue
+            if (isFilteredPseudoPinnedThread(summary)) {
+                skippedPinnedCount++
+                continue
+            }
             if (seenTids.add(summary.tid)) {
                 threads.add(summary)
             }
@@ -130,11 +134,32 @@ class BoardParser(
         )
     }
 
+    /**
+     * 过滤「提前置顶」伪普通帖（时间列为 Top-marks）以及達蓋爾的旗幟（fid=16）常年版规/教程贴。
+     */
+    private fun isFilteredPseudoPinnedThread(summary: ThreadSummary): Boolean {
+        if (summary.postDate.contains("Top-marks", ignoreCase = true)) {
+            return true
+        }
+        if (summary.fid == BoardType.DAGUERRE.fid) {
+            if (summary.tid == "5071889") return true
+            if (summary.title.contains("包教晓简单发图教程三部曲") ||
+                summary.title.contains("包教曉簡單發圖教程三部曲") ||
+                summary.title.contains("自拍区发帖前必看版规") ||
+                summary.title.contains("自拍區發帖前必看版規")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun isPinnedOrNoticeRow(row: Element): Boolean {
         val rowHtml = row.html().lowercase()
         val rowText = row.text()
         if (rowHtml.contains("notice.php")) return true
         if (rowHtml.contains("headtopic") || rowHtml.contains("top.gif")) return true
+        if (rowText.contains("Top-marks", ignoreCase = true)) return true
         if (rowText.contains("論壇公告") || rowText.contains("论坛公告")) return true
         if (rowText.contains("置頂") || rowText.contains("置顶")) return true
 
