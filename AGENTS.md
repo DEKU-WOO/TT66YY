@@ -23,15 +23,16 @@
    - **自动排错上限（最多 3 次）**：若构建失败，立即执行 `gh run view <run-id> --log-failed` 查看失败日志，定位根因并修改代码、提交并重新推送，再次 `gh run watch` 验证；**最多自动修复重试 3 轮**。若 3 轮后仍失败，必须立即停止修改，整理清晰的核心报错原因汇报给用户共同决策。
    - **依然严禁本地编译**：全过程严禁在本地调用 `java`、`gradle`、`./gradlew` 或探测本地 SDK。
 4. **工具链与 SDK 基线**：`JDK 21 (temurin)` / `Gradle 9.7.1` / `AGP 9.4.1` / `Kotlin 2.4.21` / `KSP 2.3.12`；`compileSdk = 37`（满足 `okhttp 5.5.1` 与 AGP 9.4.1 要求）、`targetSdk = 36`、`minSdk = 26`。
-5. **MVVM + 清晰分层包结构**（位于 `app/src/main/java/com/tt66yy/reader/`）：
-   - `data/network`：OkHttp 客户端、镜像域名切换、Cookie/请求头与网络层封装
-   - `data/parser`：Jsoup HTML 解析器（版块列表、帖子详情、图床链接、种子/磁力提取）
-   - `data/local`：Room 数据库（历史、收藏、离线记录等）与 DataStore Preferences 配置持久化
-   - `data/webdav`：飞牛 WebDAV 客户端与归档上传逻辑
-   - `data/sync`：跨设备数据同步与备份恢复策略
+5. **固定云端 Debug 签名规范**：
+   - 仓库锁定固定签名文件 `app/debug.keystore`（首次 CI 自动生成并由 `github-actions[bot]` 回写 `main` 分支，`.gitignore` 显式放行 `!app/debug.keystore`），确保每次云端构建 APK 签名一致、支持直接覆盖安装。
+6. **最终精简架构与分层包结构**（位于 `app/src/main/java/com/tt66yy/reader/`）：
+   - 保持当前极客全信息界面、梦幻紫深浅双色主题与现有桌面图标，**不规划阶段五跨设备同步与阶段六 UI 重绘**。
+   - `data/network`：OkHttp 客户端、全动态两跳镜像引擎（OkHttp 快通道 + 离屏无头 WebView 兜底）、持久化登录 CookieJar、原生登录与 BT 三步穿透取种
+   - `data/parser`：Jsoup HTML 解析器（版块列表、三模态帖子详情、图床链接、种子/磁力提取、两跳镜像解析）
+   - `data/local`：Room 预览缓存数据库、DataStore Preferences 配置持久化、1GB 留新清旧缓存维护与相册单图保存
+   - `data/webdav`：飞牛 WebDAV 客户端（Basic Auth + PROPFIND/MKCOL/PUT）与归档上传逻辑
    - `ui/theme`：梦幻紫（Dreamy Purple）双色主题、色彩体系与字体排版
-   - `ui/components`：全局可复用 Compose 组件与 M3 Expressive 动效组件
-   - `ui/screens`：各业务页面及对应 ViewModel / UiState
+   - `ui/debug`：极客全信息主界面、三模态详情阅读器、红线限高三段式设置底部弹窗及 ViewModel / UiState
 
 ---
 
@@ -54,7 +55,9 @@
 
 ## 4. 固定全局约定
 
-- **默认主域名**：`https://t66y.com`
+- **默认永久锚点与全动态镜像**：仅保留唯一永久锚点 `https://t66y.com` 与官方公告帖入口，零硬编码临时镜像域名；抓新后覆盖替换旧池并测速切换最快镜像，冷启动超 12 小时或镜像池为空时静默刷新。
+- **缓存维护规范**：Coil 3 磁盘缓存目录为 `cacheDir/image_cache`，默认上限 `1 GB`（可选 `500M / 1G / 2G`），默认保留 `30 天`（可选 `7 / 30 / 90 天`）；冷启动 4 秒后后台静默执行“留新清旧”清理，超上限时按最旧修改时间回收至 `83%` 水位线。
+- **相册单图保存目录**：`Pictures/TT66YY/<安全帖名>/`
 - **本地种子归档目录**：`Download/TT66YY/YYYY-MM-DD/`
 - **飞牛 WebDAV 归档目录**：`/TT66YY/YYYY-MM-DD/`
 - **搜索规则**：强制锁定单版块搜索，且强制按发帖时间逆序排列（`orderway=postdate&asc=desc`）

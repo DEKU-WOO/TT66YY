@@ -1,6 +1,7 @@
 package com.tt66yy.reader.data.parser
 
 import android.os.SystemClock
+import com.tt66yy.reader.data.model.AuthorFloor
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
@@ -14,15 +15,13 @@ import org.jsoup.nodes.Element
 import kotlin.random.Random
 
 /**
- * 三模态帖子详情解析引擎（真实 DOM + toread=2 双轨截断降级 + 每次最多 5 页分批续载）：
+ * 三模态帖子详情解析引擎：
  *
  * 1. IMAGE_GALLERY：纯看图模式（全量高清直链 + 深度去噪楼主文字说明）
- * 2. TEXT_READER：文学/技术只看楼主多楼层无缝拼接
- *    - 使用草榴真实只看楼主接口 `read.php?tid=$tid&toread=2&page=$page`；
- *    - 从 `<script>` 提取 `var authorid = (\d+);` 作为 `authorUid`；
- *    - 每个楼层解析独立 `div.t.t2`（层主名自动清洗 `[樓主]`/`[楼主]`、底部 `Posted:` 时间、正文去噪与引用框剔除）；
- *    - 自动侦测站点 `toread=2` 超长帖截断第 1 页 Bug：试探 `toread=2&page=2` 无新增时自动降级常规分页按层主名严格过滤；
- *    - 单次分批上限 5 页（页间 250~450ms 随机延迟），提供 `loadMoreAuthorPages` 按需续载。
+ * 2. TEXT_READER：文学/技术只看楼主「首屏第 1 页秒进 + 本地楼层队列按 >= 20,000 字完整楼层切片」
+ *    - 进入详情仅加载第 1 页立即渲染首屏，按完整楼层存入本地内存队列，绝不从单楼层中间硬截断；
+ *    - 滚动接近末尾时调用 [loadNextAuthorChunk]，优先从本地队列 0 延迟秒拼 >= 20,000 字，
+ *      队列不足时自动静默拉取后续页（并兼容 toread=2 超长帖截断自动降级为常规分页按层主名过滤）。
  * 3. BT_DOWNLOAD：看图 + BT 下载区双通道解析（rmdown 还原 + .torrent + safeTorrentFileName + 0ms 离线磁力派生）
  */
 class ThreadDetailParser(
@@ -104,7 +103,7 @@ class ThreadDetailParser(
                 diagnostics = firstFetch.diagnostics,
             )
 
-            DetailMode.TEXT_READER -> parseTextReaderStitched(
+            DetailMode.TEXT_READER -> parseTextReaderFirstPageFast(
                 toreadPage1Doc = firstDoc,
                 tid = tid,
                 fid = fid,
@@ -123,39 +122,197 @@ class ThreadDetailParser(
     }
 
     /**
-     * 按需续载只看楼主后续章节（默认每次最多 5 页，页间 250ms ~ 450ms 防风控延迟）。
+     * 首屏第 1 页秒进：仅解析第 1 页全部楼主完整楼层，按 >= 20,000 字完整楼层切片展示，
+     * 剩余完整楼层暂存至 [ThreadDetail.pendingFloorQueue] 供后续 0 延迟无缝追加。
      */
-    suspend fun loadMoreAuthorPages(
-        detail: ThreadDetail,
-        maxBatchPages: Int = DEFAULT_BATCH_PAGES,
+    private fun parseTextReaderFirstPageFast(
+        toreadPage1Doc: Document,
+        tid: String,
+        fid: Int,
+        relativeUrl: String?,
+        fallbackReplyCount: Int,
+        meta: ThreadMeta,
+        baseUrl: String,
+        initialDiagnostics: NetworkDiagnostics,
     ): ThreadDetail {
-        if (detail.detailMode != DetailMode.TEXT_READER || !detail.hasMoreAuthorPages) {
+        val page1Extract = extractAuthorFloorsFromDoc(
+            doc = toreadPage1Doc,
+            baseUrl = baseUrl,
+            filterByAuthorName = null,
+        )
+
+        val displayedParagraphs = mutableListOf<String>()
+        val displayedImages = LinkedHashSet<String>()
+        val pendingQueue = ArrayDeque<AuthorFloor>()
+        var displayedChars = 0
+        var displayedFloorCount = 0
+
+        for (floor in page1Extract.floors) {
+            if (displayedFloorCount == 0 || displayedChars < CHUNK_TARGET_CHARS) {
+                displayedParagraphs.addAll(floor.paragraphs)
+                displayedImages.addAll(floor.images)
+                displayedChars += floor.charCount
+                displayedFloorCount++
+            } else {
+                pendingQueue.addLast(floor)
+            }
+        }
+
+        val (toreadTotalPages, toreadHasNext) = HtmlParseUtils.parsePagination(toreadPage1Doc, 1)
+        val estimatedTotalPages = maxOf(toreadTotalPages, if (toreadHasNext) 2 else 1)
+        val mightBeTruncated = toreadTotalPages <= 1 && !toreadHasNext &&
+            (fallbackReplyCount >= 8 || page1Extract.floors.size >= 5)
+        val hasMorePages = toreadHasNext || estimatedTotalPages > 1 || mightBeTruncated
+
+        return ThreadDetail(
+            tid = tid,
+            fid = fid,
+            detailMode = DetailMode.TEXT_READER,
+            title = meta.title,
+            author = meta.author,
+            authorUid = meta.authorUid,
+            postDate = meta.postDate,
+            images = displayedImages.toList(),
+            stitchedText = displayedParagraphs.joinToString("\n\n"),
+            paragraphs = displayedParagraphs,
+            pendingFloorQueue = pendingQueue.toList(),
+            loadedAuthorPages = 1,
+            totalAuthorPages = estimatedTotalPages,
+            hasMoreAuthorPages = hasMorePages,
+            nextPageToLoad = 2,
+            usedFallbackAuthorFilter = false,
+            hasCheckedTruncateFallback = !mightBeTruncated,
+            fallbackReplyCount = fallbackReplyCount,
+            relativeUrl = relativeUrl,
+            authorFloorCount = displayedFloorCount,
+            removedQuoteCount = page1Extract.removedQuoteCount,
+            btResources = emptyList(),
+            diagnostics = initialDiagnostics,
+        )
+    }
+
+    /**
+     * 按 >= 20,000 字完整楼层切片无缝追加下一批内容：
+     * - 本地队列充足时 0 延迟秒拼；
+     * - 队列不足时自动静默拉取后续页（兼容 toread=2 超长帖截断降级），直到本批新增 >= 20,000 字或无更多页。
+     */
+    suspend fun loadNextAuthorChunk(
+        detail: ThreadDetail,
+        targetChars: Int = CHUNK_TARGET_CHARS,
+        maxNetworkPagesPerChunk: Int = DEFAULT_BATCH_PAGES,
+    ): ThreadDetail {
+        if (detail.detailMode != DetailMode.TEXT_READER || !detail.hasMoreTextToReveal) {
             return detail
         }
 
         val baseUrl = httpClient.activeBaseUrl
-        val batchLimit = maxBatchPages.coerceIn(1, 10)
         val allParagraphs = detail.paragraphs.toMutableList()
         val allImages = LinkedHashSet(detail.images)
+        val queue = ArrayDeque(detail.pendingFloorQueue)
         val existingFingerprints = HashSet<String>().apply {
-            detail.paragraphs.takeLast(12).forEach { add(it.take(80)) }
+            detail.paragraphs.takeLast(20).forEach { add(it.take(80)) }
         }
 
         var loadedPages = detail.loadedAuthorPages
         var totalPages = detail.totalAuthorPages
         var nextPage = detail.nextPageToLoad.coerceAtLeast(loadedPages + 1)
+        var usedFallback = detail.usedFallbackAuthorFilter
+        var checkedTruncate = detail.hasCheckedTruncateFallback
         var floorCount = detail.authorFloorCount
         var removedQuotes = detail.removedQuoteCount
         var latestDiagnostics = detail.diagnostics
         var hasMore = detail.hasMoreAuthorPages
 
+        var addedChars = 0
+        var fetchedNetworkPages = 0
         val parseStartMs = SystemClock.elapsedRealtime()
-        var fetchedInBatch = 0
 
-        while (fetchedInBatch < batchLimit && hasMore) {
+        fun drainQueueUpToTarget() {
+            while (queue.isNotEmpty() && addedChars < targetChars) {
+                val floor = queue.removeFirst()
+                allParagraphs.addAll(floor.paragraphs)
+                allImages.addAll(floor.images)
+                floor.paragraphs.forEach { existingFingerprints.add(it.take(80)) }
+                addedChars += floor.charCount
+                floorCount++
+            }
+        }
+
+        // 1. 优先从本地内存楼层队列 0 延迟秒拼
+        drainQueueUpToTarget()
+
+        // 2. 若队列不足 20,000 字且站点仍有后续页，先处理延迟的 toread=2 截断探测
+        if (addedChars < targetChars && hasMore && !checkedTruncate && !usedFallback && loadedPages == 1 && totalPages <= 1) {
+            checkedTruncate = true
+            val normalPage1Url = httpClient.buildUrl(
+                detail.relativeUrl?.takeIf { it.isNotBlank() } ?: "read.php?tid=${detail.tid}&page=1",
+                baseUrl,
+            )
+            delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
+            val normalFetch = httpClient.getHtml(normalPage1Url)
+            if (normalFetch.isSuccessful && normalFetch.html.isNotBlank()) {
+                val normalDoc = Jsoup.parse(normalFetch.html)
+                val (normalTotalPages, normalHasNext) = HtmlParseUtils.parsePagination(normalDoc, 1)
+                if (normalTotalPages > 1 || normalHasNext) {
+                    delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
+                    val probeUrl = httpClient.buildUrl("read.php?tid=${detail.tid}&toread=2&page=2", baseUrl)
+                    val probeFetch = httpClient.getHtml(probeUrl)
+                    var toreadPage2Valid = false
+
+                    if (probeFetch.isSuccessful && probeFetch.html.isNotBlank()) {
+                        val probeDoc = Jsoup.parse(probeFetch.html)
+                        val probeExtract = extractAuthorFloorsFromDoc(
+                            doc = probeDoc,
+                            baseUrl = baseUrl,
+                            filterByAuthorName = null,
+                        )
+                        val freshFloors = probeExtract.floors.filter { floor ->
+                            floor.paragraphs.any { it.take(80) !in existingFingerprints }
+                        }
+                        if (freshFloors.isNotEmpty()) {
+                            toreadPage2Valid = true
+                            latestDiagnostics = probeFetch.diagnostics
+                            freshFloors.forEach { queue.addLast(it) }
+                            removedQuotes += probeExtract.removedQuoteCount
+                            loadedPages = 2
+                            nextPage = 3
+                            fetchedNetworkPages++
+                            val (probeTotal, probeHasNext) = HtmlParseUtils.parsePagination(probeDoc, 2)
+                            totalPages = maxOf(2, probeTotal)
+                            hasMore = probeHasNext || totalPages > 2
+                            drainQueueUpToTarget()
+                        }
+                    }
+
+                    if (!toreadPage2Valid) {
+                        usedFallback = true
+                        val normalPage1Extract = extractAuthorFloorsFromDoc(
+                            doc = normalDoc,
+                            baseUrl = baseUrl,
+                            filterByAuthorName = detail.author,
+                        )
+                        normalPage1Extract.floors
+                            .filter { floor -> floor.paragraphs.any { it.take(80) !in existingFingerprints } }
+                            .forEach { queue.addLast(it) }
+                        totalPages = maxOf(normalTotalPages, 2)
+                        loadedPages = 1
+                        nextPage = 2
+                        hasMore = totalPages > 1
+                        drainQueueUpToTarget()
+                    }
+                } else {
+                    hasMore = false
+                }
+            } else {
+                hasMore = false
+            }
+        }
+
+        // 3. 若仍不足 20,000 字且有后续页，继续拉取直到累计 >= 20,000 字或达到本轮网络页上限
+        while (addedChars < targetChars && hasMore && fetchedNetworkPages < maxNetworkPagesPerChunk) {
             delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
 
-            val pageUrl = if (detail.usedFallbackAuthorFilter) {
+            val pageUrl = if (usedFallback) {
                 httpClient.buildUrl("read.php?tid=${detail.tid}&page=$nextPage", baseUrl)
             } else {
                 httpClient.buildUrl("read.php?tid=${detail.tid}&toread=2&page=$nextPage", baseUrl)
@@ -171,32 +328,34 @@ class ThreadDetailParser(
             val pageExtract = extractAuthorFloorsFromDoc(
                 doc = doc,
                 baseUrl = baseUrl,
-                filterByAuthorName = if (detail.usedFallbackAuthorFilter) detail.author else null,
+                filterByAuthorName = if (usedFallback) detail.author else null,
             )
 
-            // 防重复页保护（toread=2 某些边界页会回环返回第 1 页）
-            val isDuplicatePage = pageExtract.paragraphs.isNotEmpty() &&
-                pageExtract.paragraphs.take(3).all { it.take(80) in existingFingerprints }
-            if (isDuplicatePage && !detail.usedFallbackAuthorFilter) {
+            val allPageParagraphs = pageExtract.floors.flatMap { it.paragraphs }
+            val isDuplicatePage = allPageParagraphs.isNotEmpty() &&
+                allPageParagraphs.take(3).all { it.take(80) in existingFingerprints }
+            if (isDuplicatePage && !usedFallback) {
                 hasMore = false
                 break
             }
 
-            pageExtract.paragraphs.forEach { p ->
-                allParagraphs.add(p)
-                existingFingerprints.add(p.take(80))
+            pageExtract.floors.forEach { floor ->
+                val hasNew = floor.paragraphs.any { it.take(80) !in existingFingerprints } || floor.images.isNotEmpty()
+                if (hasNew) {
+                    queue.addLast(floor)
+                }
             }
-            allImages.addAll(pageExtract.images)
-            floorCount += pageExtract.floorCount
             removedQuotes += pageExtract.removedQuoteCount
 
             loadedPages++
-            fetchedInBatch++
+            fetchedNetworkPages++
 
             val (parsedTotal, parsedHasNext) = HtmlParseUtils.parsePagination(doc, nextPage)
             totalPages = maxOf(totalPages, parsedTotal, nextPage)
             hasMore = parsedHasNext || nextPage < totalPages
             nextPage++
+
+            drainQueueUpToTarget()
         }
 
         val parseDurationMs = SystemClock.elapsedRealtime() - parseStartMs
@@ -204,19 +363,19 @@ class ThreadDetailParser(
             images = allImages.toList(),
             stitchedText = allParagraphs.joinToString("\n\n"),
             paragraphs = allParagraphs,
+            pendingFloorQueue = queue.toList(),
             loadedAuthorPages = loadedPages,
             totalAuthorPages = maxOf(totalPages, loadedPages),
             hasMoreAuthorPages = hasMore && nextPage <= maxOf(totalPages, nextPage),
             nextPageToLoad = nextPage,
+            usedFallbackAuthorFilter = usedFallback,
+            hasCheckedTruncateFallback = checkedTruncate,
             authorFloorCount = floorCount,
             removedQuoteCount = removedQuotes,
             diagnostics = latestDiagnostics.copy(parseDurationMs = parseDurationMs),
         )
     }
 
-    /**
-     * 模态一：纯看图模式
-     */
     private fun parseImageGallery(
         doc: Document,
         tid: String,
@@ -245,6 +404,7 @@ class ThreadDetailParser(
             hasMoreAuthorPages = false,
             nextPageToLoad = 2,
             usedFallbackAuthorFilter = false,
+            hasCheckedTruncateFallback = true,
             authorFloorCount = 1,
             removedQuoteCount = removedQuotes,
             btResources = emptyList(),
@@ -252,9 +412,6 @@ class ThreadDetailParser(
         )
     }
 
-    /**
-     * 模态三：BT 下载区模式（预览图 + 双通道提取 rmdown / .torrent / safeTorrentFileName / 0ms 离线磁力）
-     */
     private fun parseBtDownload(
         doc: Document,
         tid: String,
@@ -284,6 +441,7 @@ class ThreadDetailParser(
             hasMoreAuthorPages = false,
             nextPageToLoad = 2,
             usedFallbackAuthorFilter = false,
+            hasCheckedTruncateFallback = true,
             authorFloorCount = 1,
             removedQuoteCount = removedQuotes,
             btResources = btResources,
@@ -291,204 +449,12 @@ class ThreadDetailParser(
         )
     }
 
-    /**
-     * 模态二：文学/技术只看楼主双轨拼接（每次最多 5 页）：
-     * - 轨道 A：优先使用 `read.php?tid=$tid&toread=2&page=N`；
-     * - 截断侦测与轨道 B 降级：若 `toread=2` 第 1 页分页异常丢失且常规页数 > 1，
-     *   试探 `toread=2&page=2` 无新增或重复时自动降级为常规分页 `read.php?tid=$tid&page=N` 按层主名严格筛选。
-     */
-    private suspend fun parseTextReaderStitched(
-        toreadPage1Doc: Document,
-        tid: String,
-        fid: Int,
-        relativeUrl: String?,
-        fallbackReplyCount: Int,
-        meta: ThreadMeta,
-        baseUrl: String,
-        initialDiagnostics: NetworkDiagnostics,
-    ): ThreadDetail {
-        val allParagraphs = mutableListOf<String>()
-        val allImages = LinkedHashSet<String>()
-        val seenFingerprints = HashSet<String>()
-        var totalFloorCount = 0
-        var totalRemovedQuotes = 0
-        var latestDiagnostics = initialDiagnostics
-
-        // 1. 解析 toread=2 第 1 页全部楼主楼层
-        val page1Extract = extractAuthorFloorsFromDoc(
-            doc = toreadPage1Doc,
-            baseUrl = baseUrl,
-            filterByAuthorName = null,
-        )
-        page1Extract.paragraphs.forEach { p ->
-            allParagraphs.add(p)
-            seenFingerprints.add(p.take(80))
-        }
-        allImages.addAll(page1Extract.images)
-        totalFloorCount += page1Extract.floorCount
-        totalRemovedQuotes += page1Extract.removedQuoteCount
-
-        val (toreadTotalPages, toreadHasNext) = HtmlParseUtils.parsePagination(toreadPage1Doc, 1)
-        var usedFallback = false
-        var loadedPages = 1
-        var estimatedTotalPages = maxOf(toreadTotalPages, if (toreadHasNext) 2 else 1)
-        var nextPageToLoad = 2
-        var hasMorePages = toreadHasNext || estimatedTotalPages > 1
-
-        // 2. 侦测站点 toread=2 超长帖截断 Bug（第 1 页丢失分页栏）
-        if (toreadTotalPages <= 1 && !toreadHasNext) {
-            val shouldProbeNormal = fallbackReplyCount >= 8 || page1Extract.floorCount >= 5
-            val normalPage1Url = httpClient.buildUrl(
-                relativeUrl?.takeIf { it.isNotBlank() } ?: "read.php?tid=$tid&page=1",
-                baseUrl,
-            )
-            if (shouldProbeNormal) {
-                delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
-                val normalFetch = httpClient.getHtml(normalPage1Url)
-                if (normalFetch.isSuccessful && normalFetch.html.isNotBlank()) {
-                    val normalDoc = Jsoup.parse(normalFetch.html)
-                    val (normalTotalPages, normalHasNext) = HtmlParseUtils.parsePagination(normalDoc, 1)
-                    if (normalTotalPages > 1 || normalHasNext) {
-                        // 先试探 toread=2&page=2
-                        delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
-                        val probeUrl = httpClient.buildUrl("read.php?tid=$tid&toread=2&page=2", baseUrl)
-                        val probeFetch = httpClient.getHtml(probeUrl)
-                        var toreadPage2Valid = false
-
-                        if (probeFetch.isSuccessful && probeFetch.html.isNotBlank()) {
-                            val probeDoc = Jsoup.parse(probeFetch.html)
-                            val probeExtract = extractAuthorFloorsFromDoc(
-                                doc = probeDoc,
-                                baseUrl = baseUrl,
-                                filterByAuthorName = null,
-                            )
-                            val hasFreshContent = probeExtract.paragraphs.any { it.take(80) !in seenFingerprints }
-                            if (probeExtract.floorCount > 0 && hasFreshContent) {
-                                toreadPage2Valid = true
-                                latestDiagnostics = probeFetch.diagnostics
-                                probeExtract.paragraphs.forEach { p ->
-                                    allParagraphs.add(p)
-                                    seenFingerprints.add(p.take(80))
-                                }
-                                allImages.addAll(probeExtract.images)
-                                totalFloorCount += probeExtract.floorCount
-                                totalRemovedQuotes += probeExtract.removedQuoteCount
-                                loadedPages = 2
-                                nextPageToLoad = 3
-                                val (probeTotal, probeHasNext) = HtmlParseUtils.parsePagination(probeDoc, 2)
-                                estimatedTotalPages = maxOf(2, probeTotal)
-                                hasMorePages = probeHasNext || estimatedTotalPages > 2
-                            }
-                        }
-
-                        if (!toreadPage2Valid) {
-                            // 触发自动降级：常规分页模式，按 1 楼层主名严格筛选楼主楼层
-                            usedFallback = true
-                            // 若常规第 1 页包含第 1 页未覆盖的楼主楼层，补充进去
-                            val normalPage1AuthorExtract = extractAuthorFloorsFromDoc(
-                                doc = normalDoc,
-                                baseUrl = baseUrl,
-                                filterByAuthorName = meta.author,
-                            )
-                            normalPage1AuthorExtract.paragraphs.forEach { p ->
-                                if (p.take(80) !in seenFingerprints) {
-                                    allParagraphs.add(p)
-                                    seenFingerprints.add(p.take(80))
-                                }
-                            }
-                            allImages.addAll(normalPage1AuthorExtract.images)
-                            estimatedTotalPages = maxOf(normalTotalPages, 2)
-                            loadedPages = 1
-                            nextPageToLoad = 2
-                            hasMorePages = estimatedTotalPages > 1
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 按当前轨道继续拉取至本批上限（单次最多 5 页，页间 250~450ms 延迟）
-        while (hasMorePages && loadedPages < DEFAULT_BATCH_PAGES) {
-            delay(Random.nextLong(MIN_PAGE_DELAY_MS, MAX_PAGE_DELAY_MS + 1))
-
-            val pageUrl = if (usedFallback) {
-                httpClient.buildUrl("read.php?tid=$tid&page=$nextPageToLoad", baseUrl)
-            } else {
-                httpClient.buildUrl("read.php?tid=$tid&toread=2&page=$nextPageToLoad", baseUrl)
-            }
-
-            val nextFetch = httpClient.getHtml(pageUrl)
-            latestDiagnostics = nextFetch.diagnostics
-            if (!nextFetch.isSuccessful || nextFetch.html.isBlank()) {
-                break
-            }
-
-            val nextDoc = Jsoup.parse(nextFetch.html)
-            val extract = extractAuthorFloorsFromDoc(
-                doc = nextDoc,
-                baseUrl = baseUrl,
-                filterByAuthorName = if (usedFallback) meta.author else null,
-            )
-
-            // 非降级模式下若出现回环重复页则停止
-            val isDuplicate = extract.paragraphs.isNotEmpty() &&
-                extract.paragraphs.take(3).all { it.take(80) in seenFingerprints }
-            if (isDuplicate && !usedFallback) {
-                hasMorePages = false
-                break
-            }
-
-            extract.paragraphs.forEach { p ->
-                allParagraphs.add(p)
-                seenFingerprints.add(p.take(80))
-            }
-            allImages.addAll(extract.images)
-            totalFloorCount += extract.floorCount
-            totalRemovedQuotes += extract.removedQuoteCount
-
-            val (parsedTotal, parsedHasNext) = HtmlParseUtils.parsePagination(nextDoc, nextPageToLoad)
-            estimatedTotalPages = maxOf(estimatedTotalPages, parsedTotal, nextPageToLoad)
-            loadedPages++
-            hasMorePages = parsedHasNext || nextPageToLoad < estimatedTotalPages
-            nextPageToLoad++
-        }
-
-        return ThreadDetail(
-            tid = tid,
-            fid = fid,
-            detailMode = DetailMode.TEXT_READER,
-            title = meta.title,
-            author = meta.author,
-            authorUid = meta.authorUid,
-            postDate = meta.postDate,
-            images = allImages.toList(),
-            stitchedText = allParagraphs.joinToString("\n\n"),
-            paragraphs = allParagraphs,
-            loadedAuthorPages = loadedPages,
-            totalAuthorPages = maxOf(estimatedTotalPages, loadedPages),
-            hasMoreAuthorPages = hasMorePages,
-            nextPageToLoad = nextPageToLoad,
-            usedFallbackAuthorFilter = usedFallback,
-            authorFloorCount = totalFloorCount,
-            removedQuoteCount = totalRemovedQuotes,
-            btResources = emptyList(),
-            diagnostics = latestDiagnostics,
-        )
-    }
-
-    /**
-     * 解析单页中所有独立的 `div.t.t2` 楼层容器：
-     * - 当 `filterByAuthorName != null` 时（降级模式），严格按清洗后的层主名 == 1 楼作者名筛选；
-     * - 当 `filterByAuthorName == null` 时（`toread=2` 模式），收集所有有效楼层。
-     */
     private fun extractAuthorFloorsFromDoc(
         doc: Document,
         baseUrl: String,
         filterByAuthorName: String?,
     ): PageFloorExtract {
-        val paragraphs = mutableListOf<String>()
-        val images = LinkedHashSet<String>()
-        var floorCount = 0
+        val floors = mutableListOf<AuthorFloor>()
         var removedQuotes = 0
 
         val floorNodes = doc.select("div.t.t2")
@@ -507,38 +473,23 @@ class ThreadDetailParser(
                 val (cleanParagraphs, quotes) = HtmlParseUtils.extractCleanParagraphs(content)
                 val floorImages = HtmlParseUtils.extractContentImages(content, baseUrl)
                 if (cleanParagraphs.isNotEmpty() || floorImages.isNotEmpty()) {
-                    paragraphs.addAll(cleanParagraphs)
-                    images.addAll(floorImages)
-                    floorCount++
+                    floors.add(AuthorFloor(paragraphs = cleanParagraphs, images = floorImages))
                     removedQuotes += quotes
                 }
             }
-            return PageFloorExtract(
-                paragraphs = paragraphs,
-                images = images.toList(),
-                floorCount = floorCount,
-                removedQuoteCount = removedQuotes,
-            )
+            return PageFloorExtract(floors = floors, removedQuoteCount = removedQuotes)
         }
 
-        // 极端结构兜底：直接扫描页面内的正文容器
         val contents = doc.select("div.tpc_content, div.tpc_cont, .tpc_cont, td.tpc_content")
         for (content in contents) {
             val (cleanParagraphs, quotes) = HtmlParseUtils.extractCleanParagraphs(content)
             val floorImages = HtmlParseUtils.extractContentImages(content, baseUrl)
             if (cleanParagraphs.isNotEmpty() || floorImages.isNotEmpty()) {
-                paragraphs.addAll(cleanParagraphs)
-                images.addAll(floorImages)
-                floorCount++
+                floors.add(AuthorFloor(paragraphs = cleanParagraphs, images = floorImages))
                 removedQuotes += quotes
             }
         }
-        return PageFloorExtract(
-            paragraphs = paragraphs,
-            images = images.toList(),
-            floorCount = floorCount,
-            removedQuoteCount = removedQuotes,
-        )
+        return PageFloorExtract(floors = floors, removedQuoteCount = removedQuotes)
     }
 
     private fun selectFirstFloorContent(doc: Document): Element? {
@@ -555,9 +506,6 @@ class ThreadDetailParser(
         return HtmlParseUtils.cleanAuthorName(raw)
     }
 
-    /**
-     * 双通道提取 BT 下载资源（同步生成 safeTorrentFileName 供阶段四直接复用）。
-     */
     internal fun extractBtResources(
         contentElement: Element?,
         fallbackTitle: String,
@@ -573,7 +521,6 @@ class ThreadDetailParser(
 
         val foundHashes = LinkedHashMap<String, String?>()
 
-        // 通道一：<a> 标签
         contentElement.select("a[href]").forEach { a ->
             val unwrapped = HtmlParseUtils.unwrapRedirectUrl(a.attr("href"))
             val hash = extractRmdownHash(unwrapped) ?: extractRmdownHash(a.text())
@@ -586,7 +533,6 @@ class ThreadDetailParser(
             }
         }
 
-        // 通道二：纯文本与原始 HTML 扫描
         val combinedText = "$plainText\n${HtmlParseUtils.unwrapRedirectUrl(htmlText)}"
         rmdownHashRegex.findAll(combinedText).forEach { match ->
             val hash = match.groupValues[1].trim()
@@ -674,7 +620,6 @@ class ThreadDetailParser(
         val floorAuthor = firstFloor?.let { extractFloorAuthor(it) }.orEmpty()
         val author = floorAuthor.ifBlank { HtmlParseUtils.cleanAuthorName(fallbackAuthor) }
 
-        // 优先从页面顶部 <script> 提取真实 `var authorid = (\d+);`
         val uid = HtmlParseUtils.extractAuthorIdFromScript(rawHtml)
             ?: HtmlParseUtils.extractUidFromElement(firstFloor)
             ?: HtmlParseUtils.extractUidFromElement(doc.body())
@@ -717,11 +662,13 @@ class ThreadDetailParser(
         images = emptyList(),
         stitchedText = "",
         paragraphs = emptyList(),
+        pendingFloorQueue = emptyList(),
         loadedAuthorPages = 0,
         totalAuthorPages = 0,
         hasMoreAuthorPages = false,
         nextPageToLoad = 2,
         usedFallbackAuthorFilter = false,
+        hasCheckedTruncateFallback = true,
         authorFloorCount = 0,
         removedQuoteCount = 0,
         btResources = emptyList(),
@@ -736,13 +683,12 @@ class ThreadDetailParser(
     )
 
     private data class PageFloorExtract(
-        val paragraphs: List<String>,
-        val images: List<String>,
-        val floorCount: Int,
+        val floors: List<AuthorFloor>,
         val removedQuoteCount: Int,
     )
 
     companion object {
+        const val CHUNK_TARGET_CHARS = 20_000
         const val DEFAULT_BATCH_PAGES = 5
         private const val MIN_PAGE_DELAY_MS = 250L
         private const val MAX_PAGE_DELAY_MS = 450L

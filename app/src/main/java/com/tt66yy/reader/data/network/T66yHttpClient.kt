@@ -17,13 +17,18 @@ import java.nio.charset.Charset
 /**
  * 统一 HTML 网络访问封装：
  * - 所有响应体一律通过 `response.body.bytes()` 读取原始字节流，交由 [HtmlCharsetDecoder] 自动解码；
- * - 内置 403 / 连接超时自动故障转移：请求当前激活站点失败时，自动尝试候选镜像池下一个域名重试，
- *   成功后持久化切换 `activeBaseUrl` 并在诊断信息 `failoverNotice` 中记录。
+ * - 内置 403 / 连接超时自动故障转移，并在触发故障转移时通知外部后台静默刷新动态镜像池；
+ * - 提供 [getExternalHtml] 专门用于第二跳发布页请求（严格剥离站内 Referer 与 Sec-Fetch-Site: same-origin）。
  */
 class T66yHttpClient(
     private val htmlClient: OkHttpClient,
+    private val externalHtmlClient: OkHttpClient,
     private val domainManager: DomainManager,
 ) {
+    /** 当站内请求遭遇 403/超时并触发故障转移时，外部可注册回调静默触发新一轮动态抓镜像 */
+    @Volatile
+    var onFailoverTriggered: (() -> Unit)? = null
+
     val activeBaseUrl: String
         get() = domainManager.currentBaseUrl
 
@@ -44,10 +49,11 @@ class T66yHttpClient(
         referer: String? = null,
         allowFailover: Boolean = true,
     ): HtmlFetchResult = withContext(Dispatchers.IO) {
-        val initialResult = executeGetOnce(url, referer)
+        val initialResult = executeGetOnce(htmlClient, url, referer)
         if (!allowFailover || !shouldFailover(initialResult)) {
             return@withContext initialResult
         }
+        onFailoverTriggered?.invoke()
         tryFailoverGet(
             originalUrl = url,
             initialResult = initialResult,
@@ -55,7 +61,36 @@ class T66yHttpClient(
     }
 
     /**
-     * 使用指定编码（如 GB18030 或 UTF-8）提交表单 POST 请求（用于 PHPWind 搜索接口）。
+     * 请求外部页面（如第二跳动态发布页）：严格剥离站内 Referer 与 Sec-Fetch-Site: same-origin。
+     */
+    suspend fun getExternalHtml(url: String): HtmlFetchResult = withContext(Dispatchers.IO) {
+        executeGetOnce(externalHtmlClient, url, referer = null)
+    }
+
+    /**
+     * 使用同一站内会话客户端拉取二进制资源（如登录图形验证码图片）。
+     */
+    suspend fun getBytes(url: String, referer: String? = null): Result<ByteArray> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val builder = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                if (!referer.isNullOrBlank()) {
+                    builder.header("Referer", referer)
+                }
+                htmlClient.newCall(builder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error("HTTP ${response.code} ${response.message}")
+                    }
+                    response.body.bytes()
+                }
+            }
+        }
+
+    /**
+     * 使用指定编码（如 GB18030 或 UTF-8）提交表单 POST 请求（用于 PHPWind 搜索与登录接口）。
      */
     suspend fun postFormHtml(
         url: String,
@@ -68,6 +103,7 @@ class T66yHttpClient(
         if (!allowFailover || !shouldFailover(initialResult)) {
             return@withContext initialResult
         }
+        onFailoverTriggered?.invoke()
         tryFailoverPost(
             originalUrl = url,
             formFields = formFields,
@@ -113,7 +149,7 @@ class T66yHttpClient(
 
         for (candidateBase in candidates) {
             val switchedUrl = replaceBaseUrl(originalUrl, candidateBase) ?: continue
-            val retryResult = executeGetOnce(switchedUrl, referer = "${candidateBase.trimEnd('/')}/")
+            val retryResult = executeGetOnce(htmlClient, switchedUrl, referer = "${candidateBase.trimEnd('/')}/")
             if (retryResult.isSuccessful && retryResult.html.isNotBlank()) {
                 val persisted = domainManager.switchBaseUrl(candidateBase)
                 val notice = "原域名 $currentActiveBase $failedReason，已自动切换至可用镜像 $persisted"
@@ -171,7 +207,11 @@ class T66yHttpClient(
             .toString()
     }
 
-    private fun executeGetOnce(url: String, referer: String?): HtmlFetchResult {
+    private fun executeGetOnce(
+        client: OkHttpClient,
+        url: String,
+        referer: String?,
+    ): HtmlFetchResult {
         val startMs = SystemClock.elapsedRealtime()
         val requestBuilder = Request.Builder()
             .url(url)
@@ -179,7 +219,7 @@ class T66yHttpClient(
         if (!referer.isNullOrBlank()) {
             requestBuilder.header("Referer", referer)
         }
-        return executeHtmlRequest(requestBuilder.build(), url, startMs)
+        return executeHtmlRequest(client, requestBuilder.build(), url, startMs)
     }
 
     private fun executePostOnce(
@@ -199,16 +239,17 @@ class T66yHttpClient(
         if (!referer.isNullOrBlank()) {
             requestBuilder.header("Referer", referer)
         }
-        return executeHtmlRequest(requestBuilder.build(), url, startMs)
+        return executeHtmlRequest(htmlClient, requestBuilder.build(), url, startMs)
     }
 
     private fun executeHtmlRequest(
+        client: OkHttpClient,
         request: Request,
         originalUrl: String,
         startMs: Long,
     ): HtmlFetchResult {
         return try {
-            htmlClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 val rawBytes = response.body.bytes()
                 val contentType = response.header("Content-Type")
                 val decoded = HtmlCharsetDecoder.decode(rawBytes, contentType)

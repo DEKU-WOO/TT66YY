@@ -3,8 +3,13 @@ package com.tt66yy.reader.ui.debug
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.tt66yy.reader.data.local.AuthSessionState
+import com.tt66yy.reader.data.local.CacheDashboardStats
+import com.tt66yy.reader.data.local.CachePolicyConfig
+import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardType
+import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
@@ -12,6 +17,8 @@ import com.tt66yy.reader.data.model.SearchResult
 import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
+import com.tt66yy.reader.data.network.BtDownloadStage
+import com.tt66yy.reader.data.network.LoginProbeResult
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,17 +26,40 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 enum class DebugSubMode(val label: String) {
     BOARD_LIST("版块列表"),
     BOARD_SEARCH("单版块搜索"),
 }
 
+data class SettingsSheetUiState(
+    // 第一段：草榴登录信息
+    val authSession: AuthSessionState = AuthSessionState(),
+    val isLoggingIn: Boolean = false,
+    val loginFeedback: String? = null,
+    val requireSecurityQuestion: Boolean = false,
+    val securityQuestions: List<Pair<String, String>> = LoginProbeResult.DEFAULT_SECURITY_QUESTIONS,
+    val requireCaptcha: Boolean = false,
+    val captchaBytes: ByteArray? = null,
+    val isRefreshingCaptcha: Boolean = false,
+    // 第二段：飞牛 WebDAV
+    val webDavConfig: WebDavConfig = WebDavConfig(),
+    val isTestingWebDav: Boolean = false,
+    val webDavFeedback: String? = null,
+    // 第三段：极客缓存仪表盘与留新清旧
+    val cachePolicy: CachePolicyConfig = CachePolicyConfig(),
+    val cacheStats: CacheDashboardStats = CacheDashboardStats(),
+    val isCleaningCache: Boolean = false,
+    val cacheFeedback: String? = null,
+)
+
 data class Stage2DebugUiState(
     val domainState: DomainState = DomainState(
-        activeBaseUrl = DomainState.DEFAULT_ACTIVE_BASE_URL,
-        discoveredMirrors = DomainState.DEFAULT_MIRRORS,
+        activeBaseUrl = DomainState.PERMANENT_BASE_URL,
+        discoveredMirrors = emptyList(),
         customDomains = emptyList(),
+        lastMirrorRefreshAt = 0L,
     ),
     val isPinging: Boolean = false,
     val lastPingResult: DomainPingResult? = null,
@@ -42,6 +72,7 @@ data class Stage2DebugUiState(
     val isBoardFromMemoryCache: Boolean = false,
     val boardPageResult: BoardPageResult? = null,
     val previews: Map<String, ThreadPreview> = emptyMap(),
+    val inFlightPreviewTids: Set<String> = emptySet(),
     // 搜索模式状态
     val searchKeyword: String = "",
     val isSearching: Boolean = false,
@@ -51,6 +82,9 @@ data class Stage2DebugUiState(
     val isLoadingDetail: Boolean = false,
     val isLoadingMoreAuthorPages: Boolean = false,
     val threadDetail: ThreadDetail? = null,
+    val btDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
+    // 设置弹窗状态
+    val settingsSheet: SettingsSheetUiState = SettingsSheetUiState(),
     // 轻量提示消息
     val statusBanner: String? = null,
 )
@@ -71,6 +105,32 @@ class Stage2DebugViewModel(
         viewModelScope.launch {
             repository.domainState.collect { domainState ->
                 _uiState.update { it.copy(domainState = domainState) }
+            }
+        }
+        viewModelScope.launch {
+            repository.inFlightPreviewTids.collect { inFlight ->
+                _uiState.update { it.copy(inFlightPreviewTids = inFlight) }
+            }
+        }
+        viewModelScope.launch {
+            repository.authSessionFlow.collect { session ->
+                _uiState.update { state ->
+                    state.copy(settingsSheet = state.settingsSheet.copy(authSession = session))
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.webDavConfigFlow.collect { config ->
+                _uiState.update { state ->
+                    state.copy(settingsSheet = state.settingsSheet.copy(webDavConfig = config))
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.cachePolicyFlow.collect { policy ->
+                _uiState.update { state ->
+                    state.copy(settingsSheet = state.settingsSheet.copy(cachePolicy = policy))
+                }
             }
         }
         loadBoardPage(board = BoardType.LITERATURE, page = 1, forceRefresh = false)
@@ -103,7 +163,7 @@ class Stage2DebugViewModel(
                 }
                 loadBoardPage(_uiState.value.selectedBoard, 1, forceRefresh = true)
             } else {
-                _uiState.update { it.copy(statusBanner = "域名格式无效，请输入如 ce.xxx.info 或 https://...") }
+                _uiState.update { it.copy(statusBanner = "域名格式无效，请输入如 https://...") }
             }
         }
     }
@@ -132,9 +192,10 @@ class Stage2DebugViewModel(
             val result = repository.discoverAndSaveMirrors()
             val msg = if (result.discoveredDomains.isNotEmpty()) {
                 result.hopSummary
-                    ?: "抓取到 ${result.discoveredDomains.size} 个免翻镜像（发布页：${result.publishPageUrl ?: result.sourceUrl}）"
+                    ?: "抓到 ${result.discoveredDomains.size} 个镜像"
             } else {
-                "镜像抓取失败：${result.errorMessage ?: "未提取到有效域名"}"
+                result.hopSummary
+                    ?: "镜像抓取失败：${result.errorMessage ?: "未提取到有效域名"}"
             }
             _uiState.update {
                 it.copy(
@@ -143,12 +204,12 @@ class Stage2DebugViewModel(
                     statusBanner = msg,
                 )
             }
+            if (result.discoveredDomains.isNotEmpty() && _uiState.value.subMode == DebugSubMode.BOARD_LIST) {
+                loadBoardPage(_uiState.value.selectedBoard, 1, forceRefresh = true)
+            }
         }
     }
 
-    /**
-     * 切换版块时自动清空搜索词、清空上次搜索结果并切回「版块列表」模式，防止跨版块串状态。
-     */
     fun selectBoard(board: BoardType) {
         _uiState.update {
             it.copy(
@@ -178,7 +239,6 @@ class Stage2DebugViewModel(
         previewObserveJob?.cancel()
         repository.cancelPreviewPrefetch()
 
-        // SWR 内存缓存：未强制刷新且命中 5 分钟内缓存时，0ms 同步渲染不转进度条
         if (!forceRefresh) {
             val cached = repository.getCachedBoardPage(board, page)
             if (cached != null) {
@@ -191,7 +251,7 @@ class Stage2DebugViewModel(
                         statusBanner = null,
                     )
                 }
-                bindPreviewsAndPrefetch(cached.threads)
+                bindPreviewsAndPrefetch(board.fid, page, cached.threads)
                 return
             }
         }
@@ -219,11 +279,24 @@ class Stage2DebugViewModel(
                     statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
                 )
             }
-            bindPreviewsAndPrefetch(result.threads)
+            bindPreviewsAndPrefetch(board.fid, result.currentPage, result.threads)
         }
     }
 
-    private fun bindPreviewsAndPrefetch(threads: List<ThreadSummary>) {
+    fun onListViewportChanged(firstVisibleIndex: Int, lastVisibleIndex: Int) {
+        val state = _uiState.value
+        val pageResult = state.boardPageResult ?: return
+        if (state.subMode != DebugSubMode.BOARD_LIST) return
+        repository.onBoardViewportChanged(
+            fid = state.selectedBoard.fid,
+            page = pageResult.currentPage,
+            firstVisibleIndex = firstVisibleIndex,
+            lastVisibleIndex = lastVisibleIndex,
+            threads = pageResult.threads,
+        )
+    }
+
+    private fun bindPreviewsAndPrefetch(fid: Int, page: Int, threads: List<ThreadSummary>) {
         val tids = threads.map { it.tid }
         if (tids.isNotEmpty()) {
             previewObserveJob = viewModelScope.launch {
@@ -231,23 +304,7 @@ class Stage2DebugViewModel(
                     _uiState.update { it.copy(previews = previewMap) }
                 }
             }
-            repository.schedulePreviewPrefetch(threads)
-        }
-    }
-
-    fun clearPreviewCache() {
-        viewModelScope.launch {
-            val deleted = repository.clearPreviewCache()
-            _uiState.update {
-                it.copy(
-                    previews = emptyMap(),
-                    statusBanner = "已清空预览缓存（共清理 $deleted 条）",
-                )
-            }
-            val currentThreads = _uiState.value.boardPageResult?.threads.orEmpty()
-            if (currentThreads.isNotEmpty()) {
-                repository.schedulePreviewPrefetch(currentThreads)
-            }
+            repository.startBoardPrefetchSession(fid, page, threads)
         }
     }
 
@@ -276,6 +333,8 @@ class Stage2DebugViewModel(
         }
     }
 
+    // ==================== 三模态详情页交互 ====================
+
     fun openThreadDetail(thread: ThreadSummary) {
         detailLoadJob?.cancel()
         loadMoreJob?.cancel()
@@ -286,6 +345,7 @@ class Stage2DebugViewModel(
                     isLoadingDetail = true,
                     isLoadingMoreAuthorPages = false,
                     threadDetail = null,
+                    btDownloadStages = emptyMap(),
                 )
             }
             val detail = repository.fetchThreadDetail(thread)
@@ -299,20 +359,18 @@ class Stage2DebugViewModel(
         }
     }
 
-    fun loadMoreAuthorPages() {
+    fun loadNextAuthorChunk() {
         val currentDetail = _uiState.value.threadDetail ?: return
-        if (_uiState.value.isLoadingMoreAuthorPages || !currentDetail.hasMoreAuthorPages) return
+        if (_uiState.value.isLoadingMoreAuthorPages || !currentDetail.hasMoreTextToReveal) return
 
         loadMoreJob?.cancel()
         loadMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreAuthorPages = true) }
-            val updated = repository.loadMoreAuthorPages(currentDetail, maxBatchPages = 5)
-            val addedFloors = (updated.authorFloorCount - currentDetail.authorFloorCount).coerceAtLeast(0)
+            val updated = repository.loadNextAuthorChunk(currentDetail)
             _uiState.update {
                 it.copy(
                     isLoadingMoreAuthorPages = false,
                     threadDetail = updated,
-                    statusBanner = "已续载至第 ${updated.loadedAuthorPages}/${updated.totalAuthorPages} 页（新增 $addedFloors 个楼主楼层）",
                 )
             }
         }
@@ -327,7 +385,209 @@ class Stage2DebugViewModel(
                 isLoadingDetail = false,
                 isLoadingMoreAuthorPages = false,
                 threadDetail = null,
+                btDownloadStages = emptyMap(),
             )
+        }
+    }
+
+    fun saveGalleryImage(imageUrl: String, threadTitle: String, imageIndex: Int) {
+        viewModelScope.launch {
+            val result = repository.saveImageToGallery(
+                imageUrl = imageUrl,
+                threadTitle = threadTitle,
+                imageIndex = imageIndex,
+            )
+            val msg = result.fold(
+                onSuccess = { it },
+                onFailure = { "保存图片失败：${it.message ?: "未知错误"}" },
+            )
+            _uiState.update { it.copy(statusBanner = msg) }
+        }
+    }
+
+    fun downloadBtTorrent(item: BtResourceItem) {
+        val currentStage = _uiState.value.btDownloadStages[item.hash] ?: BtDownloadStage.IDLE
+        if (currentStage != BtDownloadStage.IDLE) return
+
+        viewModelScope.launch {
+            val result = repository.downloadBtTorrent(item) { stage ->
+                _uiState.update { state ->
+                    state.copy(btDownloadStages = state.btDownloadStages + (item.hash to stage))
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    btDownloadStages = state.btDownloadStages - item.hash,
+                    statusBanner = result.message,
+                )
+            }
+        }
+    }
+
+    // ==================== 设置弹窗（登录 / WebDAV / 缓存管理） ====================
+
+    fun refreshCacheDashboard() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val threads = state.boardPageResult?.threads.orEmpty()
+            val incompleteCount = threads.count { it.tid !in state.previews }
+            val stats = repository.collectCacheStats(incompleteCount)
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(cacheStats = stats))
+            }
+        }
+    }
+
+    fun submitT66yLogin(
+        username: String,
+        password: String,
+        question: String,
+        answer: String,
+        gdcode: String,
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isLoggingIn = true,
+                        loginFeedback = null,
+                    ),
+                )
+            }
+            val res = repository.loginT66y(
+                username = username,
+                password = password,
+                question = question,
+                answer = answer,
+                gdcode = gdcode,
+            )
+            _uiState.update { state ->
+                state.copy(
+                    settingsSheet = state.settingsSheet.copy(
+                        isLoggingIn = false,
+                        loginFeedback = res.message,
+                        requireCaptcha = if (res.success) false else (res.requireCaptcha || state.settingsSheet.requireCaptcha),
+                        captchaBytes = if (res.success) null else (res.captchaImageBytes ?: state.settingsSheet.captchaBytes),
+                        requireSecurityQuestion = if (res.success) false else (res.requireSecurityQuestion || state.settingsSheet.requireSecurityQuestion),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun refreshLoginCaptcha() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(isRefreshingCaptcha = true))
+            }
+            val bytes = repository.refreshLoginCaptcha().getOrNull()
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isRefreshingCaptcha = false,
+                        captchaBytes = bytes ?: it.settingsSheet.captchaBytes,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun logoutT66y() {
+        viewModelScope.launch {
+            repository.logoutT66y()
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        loginFeedback = "已退出登录并清除持久化 Cookie",
+                        requireCaptcha = false,
+                        captchaBytes = null,
+                        requireSecurityQuestion = false,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun saveAndTestWebDav(config: WebDavConfig) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isTestingWebDav = true,
+                        webDavFeedback = null,
+                    ),
+                )
+            }
+            val res = repository.saveAndTestWebDav(config)
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isTestingWebDav = false,
+                        webDavFeedback = res.message,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun setCacheRetentionDays(days: Int) {
+        viewModelScope.launch {
+            repository.setCacheRetentionDays(days)
+            refreshCacheDashboard()
+        }
+    }
+
+    fun setImageCacheMaxMb(maxMb: Int) {
+        viewModelScope.launch {
+            repository.setImageCacheMaxMb(maxMb)
+            refreshCacheDashboard()
+        }
+    }
+
+    fun cleanExpiredCacheOnly() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(isCleaningCache = true, cacheFeedback = null))
+            }
+            val summary = repository.cleanExpiredCacheOnly()
+            val freedMb = String.format(Locale.US, "%.1f", summary.freedBytes / (1024.0 * 1024.0))
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isCleaningCache = false,
+                        cacheFeedback = "已清理过期旧缓存：帖子 ${summary.removedDbRows} 条，图片 ${summary.removedImageFiles} 个（释放 ${freedMb} MB）",
+                    ),
+                )
+            }
+            refreshCacheDashboard()
+        }
+    }
+
+    fun clearAllCaches() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(isCleaningCache = true, cacheFeedback = null))
+            }
+            val summary = repository.clearAllCaches()
+            val freedMb = String.format(Locale.US, "%.1f", summary.freedBytes / (1024.0 * 1024.0))
+            _uiState.update {
+                it.copy(
+                    previews = emptyMap(),
+                    settingsSheet = it.settingsSheet.copy(
+                        isCleaningCache = false,
+                        cacheFeedback = "已清空全部缓存：帖子 ${summary.removedDbRows} 条，图片 ${summary.removedImageFiles} 个（释放 ${freedMb} MB）",
+                    ),
+                )
+            }
+            refreshCacheDashboard()
+            val pageResult = _uiState.value.boardPageResult
+            if (pageResult != null && pageResult.threads.isNotEmpty()) {
+                repository.startBoardPrefetchSession(
+                    fid = _uiState.value.selectedBoard.fid,
+                    page = pageResult.currentPage,
+                    threads = pageResult.threads,
+                )
+            }
         }
     }
 

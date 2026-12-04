@@ -14,18 +14,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,11 +41,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,20 +72,29 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
@@ -93,7 +108,9 @@ import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
+import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.ui.theme.ThemeMode
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 @Composable
@@ -106,6 +123,18 @@ fun Stage2DebugScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+
+    // 为 8 大版块各自持久化独立 LazyListState，点进帖子详情再返回时 100% 保持精确滚动位置
+    val boardListStates = remember {
+        BoardType.entries.associateWith { LazyListState() }
+    }
+
+    // 测量顶部控制区域（版块标签行正上方）底边高度，用于设置底部弹窗红线精准限高
+    var topHeaderBottomPx by remember { mutableFloatStateOf(0f) }
+    var showAddDomainDialog by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
 
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -132,28 +161,39 @@ fun Stage2DebugScreen(
             isLoading = uiState.isLoadingDetail,
             isLoadingMoreAuthorPages = uiState.isLoadingMoreAuthorPages,
             detail = uiState.threadDetail,
+            btDownloadStages = uiState.btDownloadStages,
             snackbarHostState = snackbarHostState,
             onBack = viewModel::closeThreadDetail,
             onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!) },
-            onLoadMoreAuthorPages = viewModel::loadMoreAuthorPages,
+            onLoadNextAuthorChunk = viewModel::loadNextAuthorChunk,
+            onDownloadBt = viewModel::downloadBtTorrent,
+            onSaveGalleryImage = { imgUrl, title, idx ->
+                viewModel.saveGalleryImage(imgUrl, title, idx)
+            },
             onCopy = copyToClipboard,
         )
         return
     }
 
-    var showAddDomainDialog by remember { mutableStateOf(false) }
+    val currentListState = boardListStates.getValue(uiState.selectedBoard)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding(),
+            )
+        },
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // 1. 顶部域名控制栏 + 主题切换
+            // 1. 顶部域名控制栏 + 主题切换（底色向上完整延伸覆盖系统状态栏，消除顶部三层色差）
             DomainControlHeader(
                 uiState = uiState,
                 themeMode = themeMode,
@@ -162,12 +202,20 @@ fun Stage2DebugScreen(
                 onOpenAddDomain = { showAddDomainDialog = true },
                 onDiscoverMirrors = viewModel::discoverMirrors,
                 onPing = viewModel::pingCurrentDomain,
+                modifier = Modifier.onGloballyPositioned { coords ->
+                    topHeaderBottomPx = coords.positionInRoot().y + coords.size.height
+                },
             )
 
-            // 2. 8 大版块横向切换条
+            // 2. 8 大版块横向切换条（切换版块自动重置目标版块滚动位置至顶部）
             BoardSelectorRow(
                 selectedBoard = uiState.selectedBoard,
-                onSelectBoard = viewModel::selectBoard,
+                onSelectBoard = { targetBoard ->
+                    if (targetBoard != uiState.selectedBoard) {
+                        scope.launch { boardListStates[targetBoard]?.scrollToItem(0) }
+                        viewModel.selectBoard(targetBoard)
+                    }
+                },
             )
 
             // 3. 模式切换（列表 / 单版块搜索）
@@ -183,6 +231,8 @@ fun Stage2DebugScreen(
             when (uiState.subMode) {
                 DebugSubMode.BOARD_LIST -> BoardListDebugPane(
                     uiState = uiState,
+                    listState = currentListState,
+                    onViewportChanged = viewModel::onListViewportChanged,
                     onRefresh = {
                         viewModel.loadBoardPage(
                             board = uiState.selectedBoard,
@@ -193,14 +243,19 @@ fun Stage2DebugScreen(
                     onPrevPage = {
                         val current = uiState.boardPageResult?.currentPage ?: 1
                         if (current > 1) {
+                            scope.launch { currentListState.scrollToItem(0) }
                             viewModel.loadBoardPage(uiState.selectedBoard, current - 1, forceRefresh = false)
                         }
                     },
                     onNextPage = {
                         val current = uiState.boardPageResult?.currentPage ?: 1
+                        scope.launch { currentListState.scrollToItem(0) }
                         viewModel.loadBoardPage(uiState.selectedBoard, current + 1, forceRefresh = false)
                     },
-                    onClearCache = viewModel::clearPreviewCache,
+                    onOpenSettings = {
+                        viewModel.refreshCacheDashboard()
+                        showSettingsSheet = true
+                    },
                     onThreadClick = viewModel::openThreadDetail,
                 )
 
@@ -231,6 +286,26 @@ fun Stage2DebugScreen(
             },
         )
     }
+
+    if (showSettingsSheet) {
+        val screenHeightDp = configuration.screenHeightDp.dp
+        val topHeaderBottomDp = with(density) { topHeaderBottomPx.toDp() }
+        val maxSheetHeightDp = (screenHeightDp - topHeaderBottomDp).coerceAtLeast(320.dp)
+
+        SettingsBottomSheet(
+            state = uiState.settingsSheet,
+            maxSheetHeightDp = maxSheetHeightDp,
+            onDismiss = { showSettingsSheet = false },
+            onSubmitLogin = viewModel::submitT66yLogin,
+            onRefreshCaptcha = viewModel::refreshLoginCaptcha,
+            onLogout = viewModel::logoutT66y,
+            onTestWebDav = viewModel::saveAndTestWebDav,
+            onSelectRetentionDays = viewModel::setCacheRetentionDays,
+            onSelectImageCacheMaxMb = viewModel::setImageCacheMaxMb,
+            onCleanExpiredOnly = viewModel::cleanExpiredCacheOnly,
+            onClearAllCache = viewModel::clearAllCaches,
+        )
+    }
 }
 
 @Composable
@@ -242,197 +317,193 @@ private fun DomainControlHeader(
     onOpenAddDomain: () -> Unit,
     onDiscoverMirrors: () -> Unit,
     onPing: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     var domainMenuExpanded by remember { mutableStateOf(false) }
 
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 1.dp,
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Text(
+                text = "TT66YY · 青青河边草",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable {
+                        val next = when (themeMode) {
+                            ThemeMode.SYSTEM -> ThemeMode.LIGHT
+                            ThemeMode.LIGHT -> ThemeMode.DARK
+                            ThemeMode.DARK -> ThemeMode.SYSTEM
+                        }
+                        onThemeModeChange(next)
+                    },
             ) {
                 Text(
-                    text = "TT66YY · 阶段二解析调试",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    text = "主题:${themeMode.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
+            }
+        }
 
-                // 极简主题切换循环按钮
+        // 域名下拉 + 操作按钮行
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
                 Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable {
-                            val next = when (themeMode) {
-                                ThemeMode.SYSTEM -> ThemeMode.LIGHT
-                                ThemeMode.LIGHT -> ThemeMode.DARK
-                                ThemeMode.DARK -> ThemeMode.SYSTEM
-                            }
-                            onThemeModeChange(next)
-                        },
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { domainMenuExpanded = true },
                 ) {
-                    Text(
-                        text = "主题:${themeMode.label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = uiState.domainState.activeBaseUrl,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ArrowDropDown,
+                            contentDescription = "切换域名",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = domainMenuExpanded,
+                    onDismissRequest = { domainMenuExpanded = false },
+                ) {
+                    uiState.domainState.allAvailableDomains.forEach { domain ->
+                        val isPermanent = domain == DomainState.PERMANENT_BASE_URL
+                        val tag = when {
+                            isPermanent -> " [永久主站]"
+                            domain in uiState.domainState.discoveredMirrors -> " [镜像]"
+                            else -> " [自定义]"
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "$domain$tag",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (domain == uiState.domainState.activeBaseUrl) {
+                                        FontWeight.Bold
+                                    } else {
+                                        FontWeight.Normal
+                                    },
+                                )
+                            },
+                            onClick = {
+                                domainMenuExpanded = false
+                                onSelectDomain(domain)
+                            },
+                        )
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("手动输入备用域名…", style = MaterialTheme.typography.bodySmall) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        onClick = {
+                            domainMenuExpanded = false
+                            onOpenAddDomain()
+                        },
                     )
                 }
             }
 
-            // 域名下拉 + 操作按钮行
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            OutlinedButton(
+                onClick = onDiscoverMirrors,
+                enabled = !uiState.isDiscoveringMirrors,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.height(34.dp),
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { domainMenuExpanded = true },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = uiState.domainState.activeBaseUrl,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = Icons.Default.ArrowDropDown,
-                                contentDescription = "切换域名",
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = domainMenuExpanded,
-                        onDismissRequest = { domainMenuExpanded = false },
-                    ) {
-                        uiState.domainState.allAvailableDomains.forEach { domain ->
-                            val isPermanent = domain == DomainState.PERMANENT_BASE_URL
-                            val tag = when {
-                                isPermanent -> " [永久主站]"
-                                domain in uiState.domainState.discoveredMirrors ||
-                                    domain in DomainState.DEFAULT_MIRRORS -> " [镜像]"
-                                else -> " [自定义]"
-                            }
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "$domain$tag",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (domain == uiState.domainState.activeBaseUrl) {
-                                            FontWeight.Bold
-                                        } else {
-                                            FontWeight.Normal
-                                        },
-                                    )
-                                },
-                                onClick = {
-                                    domainMenuExpanded = false
-                                    onSelectDomain(domain)
-                                },
-                            )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("手动输入备用域名…", style = MaterialTheme.typography.bodySmall) },
-                            leadingIcon = {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            },
-                            onClick = {
-                                domainMenuExpanded = false
-                                onOpenAddDomain()
-                            },
-                        )
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onDiscoverMirrors,
-                    enabled = !uiState.isDiscoveringMirrors,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    if (uiState.isDiscoveringMirrors) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text("抓镜像", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onPing,
-                    enabled = !uiState.isPinging,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    if (uiState.isPinging) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("测速", style = MaterialTheme.typography.labelSmall)
-                    }
+                if (uiState.isDiscoveringMirrors) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Text("抓镜像", style = MaterialTheme.typography.labelSmall)
                 }
             }
 
-            // 测速或镜像抓取实时状态行
-            val ping = uiState.lastPingResult
-            val mirror = uiState.lastMirrorResult
-            if (ping != null || mirror != null) {
-                val statusText = buildString {
-                    if (ping != null) {
-                        append(
-                            if (ping.reachable) {
-                                "测速: HTTP ${ping.httpStatusCode} · ${ping.durationMs}ms · ${ping.detectedCharset}"
-                            } else {
-                                "测速失败: ${ping.errorMessage ?: "HTTP ${ping.httpStatusCode}"}"
-                            },
-                        )
-                    }
-                    if (mirror != null) {
-                        if (isNotEmpty()) append(" | ")
-                        if (mirror.discoveredDomains.isNotEmpty()) {
-                            append(mirror.hopSummary ?: "镜像: ${mirror.discoveredDomains.size}个")
-                            mirror.updatedHint?.let { append(" ($it)") }
+            OutlinedButton(
+                onClick = onPing,
+                enabled = !uiState.isPinging,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                if (uiState.isPinging) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("测速", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
+        // 测速或镜像抓取实时状态行
+        val ping = uiState.lastPingResult
+        val mirror = uiState.lastMirrorResult
+        if (ping != null || mirror != null) {
+            val statusText = buildString {
+                if (ping != null) {
+                    append(
+                        if (ping.reachable) {
+                            "测速: HTTP ${ping.httpStatusCode} · ${ping.durationMs}ms · ${ping.detectedCharset}"
                         } else {
-                            append(mirror.hopSummary ?: "镜像抓取失败: ${mirror.errorMessage}")
-                        }
+                            "测速失败: ${ping.errorMessage ?: "HTTP ${ping.httpStatusCode}"}"
+                        },
+                    )
+                }
+                if (mirror != null) {
+                    if (isNotEmpty()) append(" | ")
+                    if (mirror.discoveredDomains.isNotEmpty()) {
+                        append(mirror.hopSummary ?: "镜像: ${mirror.discoveredDomains.size}个")
+                        mirror.updatedHint?.let { append(" ($it)") }
+                    } else {
+                        append(mirror.hopSummary ?: "镜像抓取失败: ${mirror.errorMessage}")
                     }
                 }
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -520,20 +591,39 @@ private fun SubModeBar(
 @Composable
 private fun BoardListDebugPane(
     uiState: Stage2DebugUiState,
+    listState: LazyListState,
+    onViewportChanged: (Int, Int) -> Unit,
     onRefresh: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
-    onClearCache: () -> Unit,
+    onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
 ) {
     val pageResult = uiState.boardPageResult
+
+    // 监听当前版块列表可见索引范围，驱动视口动态追随预取与 [未完成] 断点续传
+    LaunchedEffect(listState, uiState.selectedBoard, pageResult?.currentPage, pageResult?.threads?.size) {
+        snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            if (visible.isEmpty()) {
+                -1 to -1
+            } else {
+                visible.first().index to visible.last().index
+            }
+        }
+            .distinctUntilChanged()
+            .collect { (firstIdx, lastIdx) ->
+                if (firstIdx >= 0 && lastIdx >= firstIdx) {
+                    onViewportChanged(firstIdx, lastIdx)
+                }
+            }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         if (uiState.isLoadingBoard) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        // 简明诊断条
         if (pageResult != null) {
             val d = pageResult.diagnostics
             Surface(
@@ -577,6 +667,7 @@ private fun BoardListDebugPane(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -592,7 +683,7 @@ private fun BoardListDebugPane(
                     ) {
                         Text(
                             text = pageResult?.diagnostics?.errorMessage
-                                ?: "暂无帖子数据，请切换可用镜像或点击刷新",
+                                ?: "暂无帖子数据，请点击「抓镜像」或切换可用域名后刷新",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -604,13 +695,15 @@ private fun BoardListDebugPane(
                         thread = thread,
                         detailMode = uiState.selectedBoard.detailMode,
                         preview = uiState.previews[thread.tid],
+                        isInFlight = thread.tid in uiState.inFlightPreviewTids,
+                        showCacheBadge = true,
                         onClick = { onThreadClick(thread) },
                     )
                 }
             }
         }
 
-        // 底部分页与清缓存栏
+        // 底部分页与「设置」按钮栏（右下角「设置」与左下角「上一页」「下一页」完全一致的胶囊描边样式）
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 2.dp,
@@ -618,6 +711,7 @@ private fun BoardListDebugPane(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -641,13 +735,14 @@ private fun BoardListDebugPane(
                     }
                 }
 
-                TextButton(
-                    onClick = onClearCache,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp),
                 ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("清空预览缓存", style = MaterialTheme.typography.labelMedium)
+                    Text("设置", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -659,6 +754,8 @@ private fun ThreadDebugCard(
     thread: ThreadSummary,
     detailMode: DetailMode,
     preview: ThreadPreview?,
+    isInFlight: Boolean,
+    showCacheBadge: Boolean,
     onClick: () -> Unit,
 ) {
     Card(
@@ -695,22 +792,21 @@ private fun ThreadDebugCard(
                     modifier = Modifier.weight(1f),
                 )
 
-                if (preview != null) {
-                    val badgeText = if (preview.isFreshlyFetched) "[实时]" else "[缓存]"
+                if (showCacheBadge) {
+                    val (badgeText, badgeColor) = when {
+                        preview != null -> "[缓存]" to MaterialTheme.colorScheme.tertiary
+                        isInFlight -> "[抓取中]" to MaterialTheme.colorScheme.primary
+                        else -> "[未完成]" to MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Text(
                         text = badgeText,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (preview.isFreshlyFetched) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.tertiary
-                        },
+                        color = badgeColor,
                     )
                 }
             }
 
-            // 异步预览区
             if (preview != null) {
                 val showImages = detailMode != DetailMode.TEXT_READER && preview.previewImages.isNotEmpty()
                 if (showImages) {
@@ -789,6 +885,7 @@ private fun BoardSearchDebugPane(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -865,6 +962,8 @@ private fun BoardSearchDebugPane(
                         thread = thread,
                         detailMode = uiState.selectedBoard.detailMode,
                         preview = null,
+                        isInFlight = false,
+                        showCacheBadge = false,
                         onClick = { onThreadClick(thread) },
                     )
                 }
@@ -902,53 +1001,77 @@ private fun ThreadDetailDebugView(
     isLoading: Boolean,
     isLoadingMoreAuthorPages: Boolean,
     detail: ThreadDetail?,
+    btDownloadStages: Map<String, BtDownloadStage>,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onReload: () -> Unit,
-    onLoadMoreAuthorPages: () -> Unit,
+    onLoadNextAuthorChunk: () -> Unit,
+    onDownloadBt: (BtResourceItem) -> Unit,
+    onSaveGalleryImage: (imageUrl: String, threadTitle: String, imageIndex: Int) -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
+    val detailListState = rememberLazyListState()
+
+    // 纯文阅读器：监听滚动接近末尾，自动无缝追加下一批 >= 20,000 字完整楼层
+    LaunchedEffect(detailListState, detail?.tid, detail?.paragraphs?.size, detail?.hasMoreTextToReveal, isLoadingMoreAuthorPages) {
+        if (detail?.detailMode != DetailMode.TEXT_READER) return@LaunchedEffect
+        snapshotFlow {
+            val total = detailListState.layoutInfo.totalItemsCount
+            val lastVisible = detailListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to total
+        }
+            .distinctUntilChanged()
+            .collect { (lastVisible, total) ->
+                if (total > 0 && lastVisible >= total - 4 && detail.hasMoreTextToReveal && !isLoadingMoreAuthorPages) {
+                    onLoadNextAuthorChunk()
+                }
+            }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding(),
+            )
+        },
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // 顶部导航条
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                tonalElevation = 1.dp,
+            // 顶部导航条（底色向上完整延伸覆盖系统状态栏，消除色差）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .statusBarsPadding()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = detail?.title?.ifBlank { thread.title } ?: thread.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val modeLabel = detail?.detailMode?.label ?: BoardType.fromFid(thread.fid).detailMode.label
-                        Text(
-                            text = "tid=${thread.tid} | fid=${thread.fid} | $modeLabel",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(onClick = onReload) {
-                        Icon(Icons.Default.Refresh, contentDescription = "重新抓取")
-                    }
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = detail?.title?.ifBlank { thread.title } ?: thread.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val modeLabel = detail?.detailMode?.label ?: BoardType.fromFid(thread.fid).detailMode.label
+                    Text(
+                        text = "tid=${thread.tid} | fid=${thread.fid} | $modeLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onReload) {
+                    Icon(Icons.Default.Refresh, contentDescription = "重新抓取")
                 }
             }
 
@@ -962,11 +1085,14 @@ private fun ThreadDetailDebugView(
                 }
             } else if (detail != null) {
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                    state = detailListState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // 通用元信息卡片
+                    // 通用元信息卡片（保留全量调试头）
                     item {
                         DetailMetaCard(detail = detail)
                     }
@@ -999,22 +1125,68 @@ private fun ThreadDetailDebugView(
                                 BtResourceDebugCard(
                                     index = index + 1,
                                     item = item,
+                                    downloadStage = btDownloadStages[item.hash] ?: BtDownloadStage.IDLE,
+                                    onDownloadBt = { onDownloadBt(item) },
                                     onCopy = onCopy,
                                 )
                             }
                         }
                     }
 
-                    // 文学/技术只看楼主正文（模态二）或看图简短说明（去噪后为空则直接隐藏）
-                    if (detail.stitchedText.isNotBlank()) {
+                    // 文学/技术只看楼主正文（模态二：18.sp / 30.sp 舒适阅读 + 分段渲染支持无缝滚底续载）
+                    if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
                         item {
-                            val sectionTitle = if (detail.detailMode == DetailMode.TEXT_READER) {
-                                "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）"
-                            } else {
-                                "楼主文字说明"
-                            }
                             Text(
-                                text = sectionTitle,
+                                text = "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        itemsIndexed(detail.paragraphs) { _, paragraph ->
+                            Text(
+                                text = paragraph,
+                                fontSize = 18.sp,
+                                lineHeight = 30.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                        item {
+                            if (isLoadingMoreAuthorPages) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "正在自动加载下一批完整楼层…",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            } else if (!detail.hasMoreTextToReveal) {
+                                Text(
+                                    text = "— 已加载全部楼主楼层，下面没有了 —",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                )
+                            }
+                        }
+                    } else if (detail.stitchedText.isNotBlank()) {
+                        // 看图 / BT 楼主简短说明
+                        item {
+                            Text(
+                                text = "楼主文字说明",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -1035,43 +1207,24 @@ private fun ThreadDetailDebugView(
                         }
                     }
 
-                    // 只看楼主按需续载按钮（每次 +5 页）
-                    if (detail.detailMode == DetailMode.TEXT_READER && detail.hasMoreAuthorPages) {
-                        item {
-                            Button(
-                                onClick = onLoadMoreAuthorPages,
-                                enabled = !isLoadingMoreAuthorPages,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                if (isLoadingMoreAuthorPages) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("正在续载后续章节…")
-                                } else {
-                                    Text("继续加载后续章节（+5 页，当前第 ${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页）")
-                                }
-                            }
-                        }
-                    }
-
-                    // 图片列表（纯看图 / BT 预览图 / 文学技术贴穿插图）
+                    // 图片列表（纯看图支持右下角单图下载；BT 与纯文不加下载按钮；全部取消点击复制原链）
                     if (detail.images.isNotEmpty()) {
                         item {
                             Text(
-                                text = "正文图片直链（共 ${detail.images.size} 张，点击可复制原链）",
+                                text = "正文图片（共 ${detail.images.size} 张）",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
+                        val showSaveButton = detail.detailMode == DetailMode.IMAGE_GALLERY
                         itemsIndexed(detail.images) { index, imgUrl ->
                             DebugImageCard(
                                 index = index + 1,
                                 imageUrl = imgUrl,
-                                onCopyUrl = { onCopy("图片原链", imgUrl) },
+                                showSaveButton = showSaveButton,
+                                onSaveClick = {
+                                    onSaveGalleryImage(imgUrl, detail.title.ifBlank { thread.title }, index + 1)
+                                },
                             )
                         }
                     }
@@ -1109,8 +1262,13 @@ private fun DetailMetaCard(detail: ThreadDetail) {
             )
             if (detail.detailMode == DetailMode.TEXT_READER) {
                 val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
+                val queueHint = if (detail.pendingFloorQueue.isNotEmpty()) {
+                    "，队列待拼 ${detail.pendingFloorQueue.size} 楼"
+                } else {
+                    ""
+                }
                 Text(
-                    text = "通道: $modeTag | 已拼接 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页${if (detail.hasMoreAuthorPages) "，可续载" else ""}) | 剔除引用框: ${detail.removedQuoteCount} 次",
+                    text = "通道: $modeTag | 已展示 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页$queueHint) | 剔除引用框: ${detail.removedQuoteCount} 次",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -1129,8 +1287,11 @@ private fun DetailMetaCard(detail: ThreadDetail) {
 private fun BtResourceDebugCard(
     index: Int,
     item: BtResourceItem,
+    downloadStage: BtDownloadStage,
+    onDownloadBt: () -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
+    val isBusy = downloadStage != BtDownloadStage.IDLE
     Card(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -1169,13 +1330,18 @@ private fun BtResourceDebugCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
-                    onClick = { onCopy("rmdown 链接", item.rmdownUrl) },
+                    onClick = onDownloadBt,
+                    enabled = !isBusy,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(32.dp),
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                    if (isBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                    }
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("复制 rmdown", style = MaterialTheme.typography.labelSmall)
+                    Text(downloadStage.label, style = MaterialTheme.typography.labelSmall)
                 }
                 if (!item.offlineMagnet.isNullOrBlank()) {
                     Button(
@@ -1197,33 +1363,56 @@ private fun BtResourceDebugCard(
 private fun DebugImageCard(
     index: Int,
     imageUrl: String,
-    onCopyUrl: () -> Unit,
+    showSaveButton: Boolean,
+    onSaveClick: () -> Unit,
 ) {
     var loadStatus by remember(imageUrl) { mutableStateOf("加载中…") }
 
     Card(
-        onClick = onCopyUrl,
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            AsyncImage(
-                model = imageUrl,
-                contentDescription = "图片 $index",
-                contentScale = ContentScale.FillWidth,
-                onState = { state ->
-                    loadStatus = when (state) {
-                        is AsyncImagePainter.State.Success -> "加载成功"
-                        is AsyncImagePainter.State.Error -> "加载失败: ${state.result.throwable.message ?: "unknown"}"
-                        is AsyncImagePainter.State.Loading -> "加载中…"
-                        AsyncImagePainter.State.Empty -> "空"
+            Box(modifier = Modifier.fillMaxWidth()) {
+                AsyncImage(
+                    model = imageUrl,
+                    contentDescription = "图片 $index",
+                    contentScale = ContentScale.FillWidth,
+                    onState = { state ->
+                        loadStatus = when (state) {
+                            is AsyncImagePainter.State.Success -> "加载成功"
+                            is AsyncImagePainter.State.Error -> "加载失败: ${state.result.throwable.message ?: "unknown"}"
+                            is AsyncImagePainter.State.Loading -> "加载中…"
+                            AsyncImagePainter.State.Empty -> "空"
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 420.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                )
+                if (showSaveButton) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable { onSaveClick() },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "保存图片",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = 420.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-            )
+                }
+            }
             Column(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1327,7 +1516,7 @@ private fun AddCustomDomainDialog(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("例如 ce.xxx.info 或 https://...") },
+                placeholder = { Text("例如 https://...") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

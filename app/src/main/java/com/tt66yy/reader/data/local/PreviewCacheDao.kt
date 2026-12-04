@@ -34,4 +34,13 @@ interface PreviewCacheDao {
 
     @Query("SELECT COUNT(*) FROM thread_preview_cache")
     suspend fun count(): Int
+
+    @Query("SELECT COUNT(*) FROM thread_preview_cache WHERE fid IN (20, 7)")
+    suspend fun countTextThreads(): Int
+
+    @Query("SELECT COUNT(*) FROM thread_preview_cache WHERE fid NOT IN (20, 7)")
+    suspend fun countMediaAndBtThreads(): Int
+
+    @Query("SELECT MIN(updatedAt) FROM thread_preview_cache")
+    suspend fun oldestUpdatedAt(): Long?
 }

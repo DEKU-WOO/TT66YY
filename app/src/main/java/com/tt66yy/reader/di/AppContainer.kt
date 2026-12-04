@@ -1,17 +1,24 @@
 package com.tt66yy.reader.di
 
 import android.content.Context
+import com.tt66yy.reader.data.local.CacheMaintenanceManager
 import com.tt66yy.reader.data.local.DomainPreferences
+import com.tt66yy.reader.data.local.ImageSaver
+import com.tt66yy.reader.data.local.SettingsPreferences
 import com.tt66yy.reader.data.local.TT66YYDatabase
+import com.tt66yy.reader.data.network.BtTorrentDownloader
 import com.tt66yy.reader.data.network.DomainManager
 import com.tt66yy.reader.data.network.NetworkClientFactory
+import com.tt66yy.reader.data.network.T66yAuthClient
 import com.tt66yy.reader.data.network.T66yHttpClient
+import com.tt66yy.reader.data.network.WebViewMirrorFallback
 import com.tt66yy.reader.data.parser.BoardParser
 import com.tt66yy.reader.data.parser.MirrorDiscoveryParser
 import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
 import com.tt66yy.reader.data.repository.PreviewPrefetchManager
 import com.tt66yy.reader.data.repository.T66yRepository
+import com.tt66yy.reader.data.webdav.WebDavClient
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 
@@ -31,16 +38,26 @@ class AppContainer(context: Context) {
         DomainPreferences(context = appContext, json = json)
     }
 
+    val settingsPreferences: SettingsPreferences by lazy {
+        SettingsPreferences(context = appContext, json = json)
+    }
+
     val domainManager: DomainManager by lazy {
         DomainManager(domainPreferences = domainPreferences)
     }
 
     val networkClientFactory: NetworkClientFactory by lazy {
-        NetworkClientFactory(domainManager = domainManager)
+        NetworkClientFactory(
+            domainManager = domainManager,
+            settingsPreferences = settingsPreferences,
+        )
     }
 
     val htmlOkHttpClient: OkHttpClient
         get() = networkClientFactory.htmlClient
+
+    val externalHtmlOkHttpClient: OkHttpClient
+        get() = networkClientFactory.externalHtmlClient
 
     val imageOkHttpClient: OkHttpClient
         get() = networkClientFactory.imageClient
@@ -48,18 +65,32 @@ class AppContainer(context: Context) {
     val httpClient: T66yHttpClient by lazy {
         T66yHttpClient(
             htmlClient = htmlOkHttpClient,
+            externalHtmlClient = externalHtmlOkHttpClient,
             domainManager = domainManager,
         )
+    }
+
+    val webViewMirrorFallback: WebViewMirrorFallback by lazy {
+        WebViewMirrorFallback(appContext = appContext)
     }
 
     val database: TT66YYDatabase by lazy {
         TT66YYDatabase.create(appContext)
     }
 
+    val cacheMaintenanceManager: CacheMaintenanceManager by lazy {
+        CacheMaintenanceManager(
+            appContext = appContext,
+            previewCacheDao = database.previewCacheDao(),
+            settingsPreferences = settingsPreferences,
+        )
+    }
+
     val mirrorDiscoveryParser: MirrorDiscoveryParser by lazy {
         MirrorDiscoveryParser(
             httpClient = httpClient,
             domainManager = domainManager,
+            webViewMirrorFallback = webViewMirrorFallback,
         )
     }
 
@@ -83,6 +114,33 @@ class AppContainer(context: Context) {
         )
     }
 
+    val authClient: T66yAuthClient by lazy {
+        T66yAuthClient(
+            httpClient = httpClient,
+            cookieJar = networkClientFactory.cookieJar,
+            settingsPreferences = settingsPreferences,
+        )
+    }
+
+    val webDavClient: WebDavClient by lazy {
+        WebDavClient()
+    }
+
+    val btTorrentDownloader: BtTorrentDownloader by lazy {
+        BtTorrentDownloader(
+            appContext = appContext,
+            settingsPreferences = settingsPreferences,
+            webDavClient = webDavClient,
+        )
+    }
+
+    val imageSaver: ImageSaver by lazy {
+        ImageSaver(
+            appContext = appContext,
+            imageOkHttpClient = imageOkHttpClient,
+        )
+    }
+
     val repository: T66yRepository by lazy {
         T66yRepository(
             domainManager = domainManager,
@@ -92,6 +150,12 @@ class AppContainer(context: Context) {
             threadDetailParser = threadDetailParser,
             searchParser = searchParser,
             previewPrefetchManager = previewPrefetchManager,
+            authClient = authClient,
+            webDavClient = webDavClient,
+            btTorrentDownloader = btTorrentDownloader,
+            imageSaver = imageSaver,
+            settingsPreferences = settingsPreferences,
+            cacheMaintenanceManager = cacheMaintenanceManager,
         )
     }
 }

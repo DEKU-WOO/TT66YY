@@ -1,0 +1,588 @@
+package com.tt66yy.reader.ui.debug
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.tt66yy.reader.data.local.CachePolicyConfig
+import com.tt66yy.reader.data.local.WebDavConfig
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 红线精准限高三段式设置底部弹窗：
+ * - 最大高度严格限制为 `maxSheetHeightDp`（屏幕可用高度 - 顶部控制区底边），确保最高仅盖住版块标签行，绝不遮挡上方调试控制区；
+ * - 内层 `verticalScroll + imePadding`，每个 `OutlinedTextField` 绑定 `BringIntoViewRequester` 确保软键盘不遮挡；
+ * - 严格三段式结构：
+ *   1. 草榴登录信息（常态无验证占位，触发安全提问/验证码时动态向下展开）；
+ *   2. 飞牛 WebDAV 信息（网址/用户名/密码/指定文件夹 + 专属测试连接按钮）；
+ *   3. 极客等宽缓存仪表盘 + 留新清旧配置条 + 并排双清理按钮。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsBottomSheet(
+    state: SettingsSheetUiState,
+    maxSheetHeightDp: Dp,
+    onDismiss: () -> Unit,
+    onSubmitLogin: (username: String, password: String, question: String, answer: String, gdcode: String) -> Unit,
+    onRefreshCaptcha: () -> Unit,
+    onLogout: () -> Unit,
+    onTestWebDav: (WebDavConfig) -> Unit,
+    onSelectRetentionDays: (Int) -> Unit,
+    onSelectImageCacheMaxMb: (Int) -> Unit,
+    onCleanExpiredOnly: () -> Unit,
+    onClearAllCache: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+
+    // 第一段：草榴登录输入状态
+    var t66yUsername by remember { mutableStateOf(state.authSession.username) }
+    var t66yPassword by remember { mutableStateOf("") }
+    var selectedQuestionValue by remember { mutableStateOf("0") }
+    var questionAnswer by remember { mutableStateOf("") }
+    var captchaInput by remember { mutableStateOf("") }
+    var questionMenuExpanded by remember { mutableStateOf(false) }
+
+    // 第二段：飞牛 WebDAV 输入状态（随 DataStore 首次同步）
+    var davUrl by remember { mutableStateOf(state.webDavConfig.url) }
+    var davUser by remember { mutableStateOf(state.webDavConfig.username) }
+    var davPass by remember { mutableStateOf(state.webDavConfig.password) }
+    var davFolder by remember { mutableStateOf(state.webDavConfig.folder) }
+
+    LaunchedEffect(state.webDavConfig) {
+        if (davUrl.isBlank() && state.webDavConfig.url.isNotBlank()) davUrl = state.webDavConfig.url
+        if (davUser.isBlank() && state.webDavConfig.username.isNotBlank()) davUser = state.webDavConfig.username
+        if (davPass.isBlank() && state.webDavConfig.password.isNotBlank()) davPass = state.webDavConfig.password
+        if (davFolder == WebDavConfig.DEFAULT_FOLDER && state.webDavConfig.folder.isNotBlank()) {
+            davFolder = state.webDavConfig.folder
+        }
+    }
+
+    LaunchedEffect(state.authSession.username) {
+        if (t66yUsername.isBlank() && state.authSession.username.isNotBlank()) {
+            t66yUsername = state.authSession.username
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxSheetHeightDp.coerceAtLeast(320.dp))
+                .verticalScroll(scrollState)
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // ==================== 第一段：草榴登录信息 ====================
+            SectionHeader(title = "1. 草榴登录信息（解锁真实单版块搜索）")
+
+            if (state.authSession.isLoggedIn) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "已登录：${state.authSession.username.ifBlank { "Cookie 会话有效" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        OutlinedButton(
+                            onClick = onLogout,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Text("退出登录", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            FocusBringIntoViewTextField(
+                value = t66yUsername,
+                onValueChange = { t66yUsername = it },
+                label = "账号",
+                singleLine = true,
+                imeAction = ImeAction.Next,
+            )
+            FocusBringIntoViewTextField(
+                value = t66yPassword,
+                onValueChange = { t66yPassword = it },
+                label = "密码",
+                singleLine = true,
+                isPassword = true,
+                imeAction = ImeAction.Done,
+            )
+
+            // 动态伸缩验证区（常态 0 高度，仅触发安全提问或图形验证码时展开）
+            if (state.requireSecurityQuestion) {
+                val selectedLabel = state.securityQuestions
+                    .firstOrNull { it.first == selectedQuestionValue }
+                    ?.second
+                    ?: "选择安全提问"
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { questionMenuExpanded = true },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "安全提问：$selectedLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Icon(Icons.Default.ArrowDropDown, contentDescription = null)
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = questionMenuExpanded,
+                        onDismissRequest = { questionMenuExpanded = false },
+                    ) {
+                        state.securityQuestions.forEach { (value, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label, style = MaterialTheme.typography.bodySmall) },
+                                onClick = {
+                                    selectedQuestionValue = value
+                                    questionMenuExpanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+                FocusBringIntoViewTextField(
+                    value = questionAnswer,
+                    onValueChange = { questionAnswer = it },
+                    label = "安全提问答案",
+                    singleLine = true,
+                    imeAction = ImeAction.Next,
+                )
+            }
+
+            if (state.requireCaptcha) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FocusBringIntoViewTextField(
+                        value = captchaInput,
+                        onValueChange = { captchaInput = it },
+                        label = "图形验证码",
+                        singleLine = true,
+                        imeAction = ImeAction.Done,
+                        modifier = Modifier.weight(1f),
+                    )
+                    val captchaBitmap = remember(state.captchaBytes) {
+                        state.captchaBytes?.let { bytes ->
+                            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .size(width = 112.dp, height = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !state.isRefreshingCaptcha) { onRefreshCaptcha() },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (state.isRefreshingCaptcha) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else if (captchaBitmap != null) {
+                                Image(
+                                    bitmap = captchaBitmap,
+                                    contentDescription = "点击刷新验证码",
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text("刷新", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    onSubmitLogin(
+                        t66yUsername,
+                        t66yPassword,
+                        selectedQuestionValue,
+                        questionAnswer,
+                        captchaInput,
+                    )
+                },
+                enabled = !state.isLoggingIn && t66yUsername.isNotBlank() && t66yPassword.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (state.isLoggingIn) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("登录中…")
+                } else {
+                    Text("登录 / 测试登录")
+                }
+            }
+
+            if (!state.loginFeedback.isNullOrBlank()) {
+                Text(
+                    text = state.loginFeedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            // ==================== 第二段：飞牛 WebDAV 信息 ====================
+            SectionHeader(title = "2. 飞牛 WebDAV 信息（种子自动归档）")
+
+            FocusBringIntoViewTextField(
+                value = davUrl,
+                onValueChange = { davUrl = it },
+                label = "网址（例如 http://192.168.1.10:5005）",
+                singleLine = true,
+                imeAction = ImeAction.Next,
+            )
+            FocusBringIntoViewTextField(
+                value = davUser,
+                onValueChange = { davUser = it },
+                label = "用户名",
+                singleLine = true,
+                imeAction = ImeAction.Next,
+            )
+            FocusBringIntoViewTextField(
+                value = davPass,
+                onValueChange = { davPass = it },
+                label = "密码",
+                singleLine = true,
+                isPassword = true,
+                imeAction = ImeAction.Next,
+            )
+            FocusBringIntoViewTextField(
+                value = davFolder,
+                onValueChange = { davFolder = it },
+                label = "指定文件夹（默认 /TT66YY）",
+                singleLine = true,
+                imeAction = ImeAction.Done,
+            )
+
+            OutlinedButton(
+                onClick = {
+                    onTestWebDav(
+                        WebDavConfig(
+                            url = davUrl.trim(),
+                            username = davUser.trim(),
+                            password = davPass,
+                            folder = davFolder.trim().ifBlank { WebDavConfig.DEFAULT_FOLDER },
+                        ),
+                    )
+                },
+                enabled = !state.isTestingWebDav,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (state.isTestingWebDav) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("测试连接中…")
+                } else {
+                    Text("测试连接（自动保存配置）")
+                }
+            }
+
+            if (!state.webDavFeedback.isNullOrBlank()) {
+                Text(
+                    text = state.webDavFeedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (state.webDavFeedback.startsWith("连接成功")) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            // ==================== 第三段：极客缓存明细与留新清旧 ====================
+            SectionHeader(title = "3. 极客缓存明细与「留新清旧」管理")
+
+            val stats = state.cacheStats
+            val totalMb = stats.totalSizeBytes / (1024.0 * 1024.0)
+            val dbMb = stats.dbSizeBytes / (1024.0 * 1024.0)
+            val imgMb = stats.imageCacheSizeBytes / (1024.0 * 1024.0)
+            val limitText = formatLimitLabel(stats.imageCacheLimitBytes)
+            val oldestText = stats.oldestCacheTimestamp?.let { ts ->
+                SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(ts))
+            } ?: "-"
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "缓存帖子统计：总计 ${stats.totalCachedThreads} 篇（纯文 ${stats.textCachedThreads} 篇 / 图集与BT ${stats.mediaAndBtCachedThreads} 篇 / [未完成] ${stats.incompleteThreadsInCurrentList} 篇）",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "磁盘图片缓存：已存 ${stats.diskImageFileCount} 个文件",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "空间占用：总计 %.1f MB / 上限 %s（数据库 %.1f MB + 图片缓存 %.1f MB）",
+                            totalMb,
+                            limitText,
+                            dbMb,
+                            imgMb,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "最旧缓存时间：$oldestText",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // 留新清旧周期切换
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "自动清理周期（留新清旧）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CachePolicyConfig.RETENTION_DAY_OPTIONS.forEach { days ->
+                        FilterChip(
+                            selected = state.cachePolicy.retentionDays == days,
+                            onClick = { onSelectRetentionDays(days) },
+                            label = { Text("${days}天", style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+            }
+
+            // 磁盘图片缓存上限切换
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "磁盘图片缓存上限（超限自动回收至 83% 水位线）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CachePolicyConfig.IMAGE_CACHE_MB_OPTIONS.forEach { mb ->
+                        val label = when (mb) {
+                            500 -> "500M"
+                            1024 -> "1G"
+                            2048 -> "2G"
+                            else -> "${mb}M"
+                        }
+                        FilterChip(
+                            selected = state.cachePolicy.imageCacheMaxMb == mb,
+                            onClick = { onSelectImageCacheMaxMb(mb) },
+                            label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+            }
+
+            if (!state.cacheFeedback.isNullOrBlank()) {
+                Text(
+                    text = state.cacheFeedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            // 底部并排双按钮
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onCleanExpiredOnly,
+                    enabled = !state.isCleaningCache,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("仅清过期旧缓存", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onClearAllCache,
+                    enabled = !state.isCleaningCache,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("清空全部缓存", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+    )
+}
+
+@Composable
+private fun FocusBringIntoViewTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    singleLine: Boolean = true,
+    isPassword: Boolean = false,
+    imeAction: ImeAction = ImeAction.Next,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    val requester = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
+
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+        singleLine = singleLine,
+        visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (isPassword) KeyboardType.Password else KeyboardType.Text,
+            imeAction = imeAction,
+        ),
+        modifier = modifier
+            .bringIntoViewRequester(requester)
+            .onFocusEvent { focusState ->
+                if (focusState.isFocused) {
+                    scope.launch {
+                        delay(180L)
+                        requester.bringIntoView()
+                    }
+                }
+            },
+    )
+}
+
+private fun formatLimitLabel(bytes: Long): String {
+    val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+    return if (gb >= 1.0) {
+        String.format(Locale.US, "%.1f GB", gb)
+    } else {
+        "${bytes / (1024L * 1024L)} MB"
+    }
+}

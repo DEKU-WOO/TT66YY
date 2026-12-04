@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.tt66yy.reader.data.model.DomainState
@@ -19,9 +20,9 @@ private val Context.domainDataStore: DataStore<Preferences> by preferencesDataSt
 )
 
 /**
- * 基于 DataStore Preferences 的域名与镜像持久化存储：
- * - 内置 `schema_version` 自动迁移机制（CURRENT_SCHEMA_VERSION = 2），
- *   覆盖安装旧版时自动清除脏域名残留并重置为最新实测可用镜像池，无需手动卸载。
+ * 基于 DataStore Preferences 的全动态域名与镜像持久化存储：
+ * - `CURRENT_SCHEMA_VERSION = 3`：迁移时彻底清理历史硬编码旧 `ce.*`/`cf.*` 脏数据，
+ *   本地仅保留 `https://t66y.com` 作为唯一永久锚点，并记录 `lastMirrorRefreshAt`。
  */
 class DomainPreferences(
     private val context: Context,
@@ -32,11 +33,12 @@ class DomainPreferences(
         val ACTIVE_BASE_URL = stringPreferencesKey("active_base_url")
         val DISCOVERED_MIRRORS = stringPreferencesKey("discovered_mirrors_json")
         val CUSTOM_DOMAINS = stringPreferencesKey("custom_domains_json")
+        val LAST_MIRROR_REFRESH_AT = longPreferencesKey("last_mirror_refresh_at")
     }
 
     /**
-     * 检查并执行一次性配置迁移：当本地 schema_version < CURRENT_SCHEMA_VERSION 时，
-     * 清理历史旧版本抓取的脏镜像（如 diawi.com / cydiaimpactor.com / 1024jk.com）并重置默认可用池。
+     * 检查并执行一次性配置迁移：当本地 schema_version < 3 时，
+     * 清空历史硬编码旧镜像与脏域名残留，仅保留永久锚点 https://t66y.com 与合法自定义域名。
      */
     suspend fun ensureMigrated() {
         context.domainDataStore.edit { prefs ->
@@ -44,19 +46,10 @@ class DomainPreferences(
             if (currentVersion < CURRENT_SCHEMA_VERSION) {
                 val cleanedCustom = decodeUrlList(prefs[Keys.CUSTOM_DOMAINS])
                     .filterNot { isLegacyDirtyDomain(it) }
-                val currentActive = normalizeBaseUrl(prefs[Keys.ACTIVE_BASE_URL])
-                val safeActive = if (currentActive == null ||
-                    isLegacyDirtyDomain(currentActive) ||
-                    currentActive.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true)
-                ) {
-                    DomainState.DEFAULT_ACTIVE_BASE_URL
-                } else {
-                    currentActive
-                }
-
-                prefs[Keys.DISCOVERED_MIRRORS] = json.encodeToString(DomainState.DEFAULT_MIRRORS)
+                prefs[Keys.DISCOVERED_MIRRORS] = json.encodeToString(emptyList<String>())
                 prefs[Keys.CUSTOM_DOMAINS] = json.encodeToString(cleanedCustom)
-                prefs[Keys.ACTIVE_BASE_URL] = safeActive
+                prefs[Keys.ACTIVE_BASE_URL] = DomainState.PERMANENT_BASE_URL
+                prefs[Keys.LAST_MIRROR_REFRESH_AT] = 0L
                 prefs[Keys.KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION
             }
         }
@@ -64,36 +57,38 @@ class DomainPreferences(
 
     val domainStateFlow: Flow<DomainState> = context.domainDataStore.data.map { prefs ->
         val schemaVersion = prefs[Keys.KEY_SCHEMA_VERSION] ?: 0
-        val rawMirrors = decodeUrlList(prefs[Keys.DISCOVERED_MIRRORS])
-            .filterNot { isLegacyDirtyDomain(it) }
-        val effectiveMirrors = if (schemaVersion < CURRENT_SCHEMA_VERSION || rawMirrors.isEmpty()) {
-            DomainState.DEFAULT_MIRRORS
+        if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+            DomainState(
+                activeBaseUrl = DomainState.PERMANENT_BASE_URL,
+                discoveredMirrors = emptyList(),
+                customDomains = emptyList(),
+                lastMirrorRefreshAt = 0L,
+            )
         } else {
-            rawMirrors
+            val mirrors = decodeUrlList(prefs[Keys.DISCOVERED_MIRRORS])
+                .filterNot { isLegacyDirtyDomain(it) }
+                .filterNot { it.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true) }
+            val custom = decodeUrlList(prefs[Keys.CUSTOM_DOMAINS])
+                .filterNot { isLegacyDirtyDomain(it) }
+                .filterNot { it.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true) }
+            val savedActive = normalizeBaseUrl(prefs[Keys.ACTIVE_BASE_URL])
+                ?.takeUnless { isLegacyDirtyDomain(it) }
+            val active = savedActive ?: mirrors.firstOrNull() ?: DomainState.PERMANENT_BASE_URL
+            val lastRefreshAt = prefs[Keys.LAST_MIRROR_REFRESH_AT] ?: 0L
+
+            DomainState(
+                activeBaseUrl = active,
+                discoveredMirrors = mirrors,
+                customDomains = custom,
+                lastMirrorRefreshAt = lastRefreshAt,
+            )
         }
-
-        val savedActive = normalizeBaseUrl(prefs[Keys.ACTIVE_BASE_URL])
-            ?.takeUnless { isLegacyDirtyDomain(it) }
-        val active = if (schemaVersion < CURRENT_SCHEMA_VERSION) {
-            DomainState.DEFAULT_ACTIVE_BASE_URL
-        } else {
-            savedActive ?: effectiveMirrors.firstOrNull() ?: DomainState.DEFAULT_ACTIVE_BASE_URL
-        }
-
-        val custom = decodeUrlList(prefs[Keys.CUSTOM_DOMAINS])
-            .filterNot { isLegacyDirtyDomain(it) }
-
-        DomainState(
-            activeBaseUrl = active,
-            discoveredMirrors = effectiveMirrors,
-            customDomains = custom,
-        )
     }
 
     suspend fun getCurrentState(): DomainState = domainStateFlow.first()
 
     suspend fun setActiveBaseUrl(rawUrl: String): String {
-        val normalized = normalizeBaseUrl(rawUrl) ?: DomainState.DEFAULT_ACTIVE_BASE_URL
+        val normalized = normalizeBaseUrl(rawUrl) ?: DomainState.PERMANENT_BASE_URL
         context.domainDataStore.edit { prefs ->
             prefs[Keys.ACTIVE_BASE_URL] = normalized
             prefs[Keys.KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION
@@ -101,7 +96,14 @@ class DomainPreferences(
         return normalized
     }
 
-    suspend fun saveDiscoveredMirrors(mirrors: List<String>) {
+    /**
+     * 完整覆盖替换动态镜像池并更新刷新时间戳（自动淘汰已过期失效的旧镜像）。
+     */
+    suspend fun replaceDiscoveredMirrors(
+        mirrors: List<String>,
+        refreshedAt: Long = System.currentTimeMillis(),
+        newActiveBaseUrl: String? = null,
+    ) {
         val normalizedList = mirrors
             .mapNotNull { normalizeBaseUrl(it) }
             .filterNot { it.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true) }
@@ -109,6 +111,10 @@ class DomainPreferences(
             .distinct()
         context.domainDataStore.edit { prefs ->
             prefs[Keys.DISCOVERED_MIRRORS] = json.encodeToString(normalizedList)
+            prefs[Keys.LAST_MIRROR_REFRESH_AT] = refreshedAt
+            if (!newActiveBaseUrl.isNullOrBlank()) {
+                normalizeBaseUrl(newActiveBaseUrl)?.let { prefs[Keys.ACTIVE_BASE_URL] = it }
+            }
             prefs[Keys.KEY_SCHEMA_VERSION] = CURRENT_SCHEMA_VERSION
         }
     }
@@ -137,7 +143,7 @@ class DomainPreferences(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 3
 
         private val LEGACY_DIRTY_HOST_KEYWORDS = listOf(
             "diawi.com",

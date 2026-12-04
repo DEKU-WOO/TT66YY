@@ -1,18 +1,22 @@
 package com.tt66yy.reader.data.network
 
+import com.tt66yy.reader.data.local.SettingsPreferences
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 /**
- * 双 OkHttpClient 工厂：
- * 1. htmlClient：桌面版 Chrome UA + 中文 Accept-Language + 内存级 CookieJar（含 ismobile=no）；
- * 2. imageClient：图床专用，动态注入当前激活站点的 Referer 防盗链，并预留特殊图床 Referer 规则扩展口。
+ * 多通道 OkHttpClient 工厂：
+ * 1. htmlClient：桌面版 Chrome UA + 中文 Accept-Language + 持久化登录态 CookieJar（含 ismobile=no）；
+ * 2. imageClient：图床专用，动态注入当前激活站点的 Referer 防盗链，并预留特殊图床 Referer 规则扩展口；
+ * 3. externalHtmlClient：用于请求外部发布页，严格剥离站内 Referer 与 Sec-Fetch-Site: same-origin。
  */
 class NetworkClientFactory(
     private val domainManager: DomainManager,
+    private val settingsPreferences: SettingsPreferences,
 ) {
-    val cookieJar: InMemoryCookieJar = InMemoryCookieJar(
+    val cookieJar: PersistentCookieJar = PersistentCookieJar(
+        settingsPreferences = settingsPreferences,
         isSiteHost = { host -> domainManager.isKnownSiteHost(host) },
     )
 
@@ -26,6 +30,21 @@ class NetworkClientFactory(
             .retryOnConnectionFailure(true)
             .cookieJar(cookieJar)
             .addInterceptor(htmlHeaderInterceptor())
+            .build()
+    }
+
+    /**
+     * 外部发布页专用快通道客户端：不携带站内 Cookie，不附带站内 Referer，Sec-Fetch-Site 固定为 none。
+     */
+    val externalHtmlClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(externalHeaderInterceptor())
             .build()
     }
 
@@ -61,6 +80,21 @@ class NetworkClientFactory(
         chain.proceed(builder.build())
     }
 
+    private fun externalHeaderInterceptor(): Interceptor = Interceptor { chain ->
+        val original = chain.request()
+        val builder = original.newBuilder()
+            .removeHeader("Referer")
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept", HTML_ACCEPT)
+            .header("Accept-Language", ACCEPT_LANGUAGE)
+            .header("Upgrade-Insecure-Requests", "1")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "none")
+            .header("Sec-Fetch-User", "?1")
+        chain.proceed(builder.build())
+    }
+
     private fun imageAntiHotlinkInterceptor(): Interceptor = Interceptor { chain ->
         val original = chain.request()
         val host = original.url.host.lowercase()
@@ -81,10 +115,6 @@ class NetworkClientFactory(
         chain.proceed(builder.build())
     }
 
-    /**
-     * 图床防盗链 Referer 策略扩展口：
-     * 默认携带当前站点 `${activeSiteBaseUrl}/`，特殊图床（如要求自身域名做 Referer 或禁 Referer）可在此扩展。
-     */
     private fun resolveImageReferer(
         imageHost: String,
         imageScheme: String,
@@ -112,13 +142,11 @@ class NetworkClientFactory(
 
         private const val ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,zh-TW;q=0.8"
 
-        /** 需要自身域名作为 Referer 的特殊图床扩展白名单 */
         private val SELF_REFERER_HOST_SUFFIXES = setOf(
             "pximg.net",
             "sinaimg.cn",
         )
 
-        /** 不发送 Referer 的图床扩展白名单 */
         private val NO_REFERER_HOST_SUFFIXES = setOf(
             "imgur.com",
         )

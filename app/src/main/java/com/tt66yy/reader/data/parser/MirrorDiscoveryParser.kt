@@ -6,25 +6,29 @@ import com.tt66yy.reader.data.model.MirrorDiscoveryResult
 import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.network.DomainManager
 import com.tt66yy.reader.data.network.T66yHttpClient
+import com.tt66yy.reader.data.network.WebViewMirrorFallback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * 两级动态免翻镜像发现解析器（绝不写死发布页 URL）：
+ * 全动态两跳镜像发现引擎（零硬编码域名）：
  *
- * - 第一跳（论坛公告帖）：轮询当前可用论坛域名（已知镜像优先，最后尝试 https://t66y.com），
- *   请求 `read.php?tid=1648542`（失败回退 `htm_data/0612/9/5877.html`），
- *   定位“第三，发布页”附近或正文外链，动态提取发布页 URL（如 https://www.1024jk.com）。
+ * - 第一跳（论坛公告帖）：轮询当前可用域名（最后回退唯一永久锚点 `https://t66y.com`），
+ *   请求 `read.php?tid=1648542`（失败回退 `htm_data/0612/9/5877.html`），动态提取发布页 URL。
  *
- * - 第二跳（动态发布页）：请求第一跳拿到的发布页 HTML，
- *   精准提取“访问本站”区块下的“最新地址一/二/三”论坛镜像域名，
- *   严格过滤“测试地址”（如 maiyun1688.com）、“永久域名”（t66y.com）及“地址发布器/客户端下载”链接。
+ * - 第二跳 Layer 1（OkHttp 快通道）：剥离站内 Referer 与 `Sec-Fetch-Site: same-origin`，
+ *   读取原始字节智能解码后，同时扫描页面正文、`<a>` 链接与 `<script>` 代码块，
+ *   宽松匹配 `最新地址[一二三四五1-5]` 及“访问本站”区块内域名。
+ *
+ * - 第二跳 Layer 2（离屏无头 WebView JS 兜底）：若 Layer 1 返回 0 个镜像，
+ *   拉起离屏无头 WebView（总超时 8s）提取渲染后 `innerText`、`a[href]` 与 `outerHTML`。
  */
 class MirrorDiscoveryParser(
     private val httpClient: T66yHttpClient,
     private val domainManager: DomainManager,
+    private val webViewMirrorFallback: WebViewMirrorFallback,
 ) {
     private val noticePaths = listOf(
         "read.php?tid=1648542",
@@ -32,7 +36,12 @@ class MirrorDiscoveryParser(
     )
 
     private val domainRegex = Regex(
-        pattern = """(?:https?://)?([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{1,63})+\.(?:info|com|net|org|xyz|cc|top|me|la|pw|site|club|biz|co|io))""",
+        pattern = """(?:https?://)?([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{1,63})+\.[a-z]{2,})""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val latestAddressLineRegex = Regex(
+        pattern = """最新[地网網]址[一二三四五1-5]?\s*[:：]?\s*(?:https?://)?([a-zA-Z0-9.-]+\.[a-z]{2,})""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -45,7 +54,12 @@ class MirrorDiscoveryParser(
     )
 
     suspend fun discoverMirrors(): MirrorDiscoveryResult {
+        domainManager.awaitInitialized()
         val candidateForumBases = buildForumCandidateOrder()
+        val existingMirrorSet = domainManager.domainState.value.discoveredMirrors
+            .map { it.lowercase() }
+            .toSet()
+
         var lastError: String? = null
         var lastDiagnostics: NetworkDiagnostics? = null
         var lastSourceUrl = ""
@@ -90,55 +104,125 @@ class MirrorDiscoveryParser(
                 publishPageUrl = null,
                 hopSummary = null,
                 updatedHint = null,
+                channel = "OkHttp",
+                httpStatusCode = lastDiagnostics?.httpStatusCode ?: 0,
                 errorMessage = lastError ?: "第一跳未能从官方公告帖获取到动态发布页",
                 diagnostics = lastDiagnostics,
             )
         }
 
-        // 第二跳：依次访问动态提取到的发布页 URL，解析“访问本站”下的真实论坛镜像
+        // 第二跳：依次访问动态提取到的发布页（Layer 1 OkHttp 快通道 -> Layer 2 离屏 WebView 兜底）
+        var lastPublishHost = publishCandidates.first().toHttpUrlOrNull()?.host?.lowercase()
+            ?: publishCandidates.first()
+        var lastPublishHttpCode = 0
+
         for (publishUrl in publishCandidates) {
-            val publishFetch = httpClient.getHtml(publishUrl, allowFailover = false)
-            lastDiagnostics = publishFetch.diagnostics
-
-            if (!publishFetch.isSuccessful || publishFetch.html.isBlank()) {
-                lastError = "第二跳请求发布页失败 ($publishUrl): ${publishFetch.diagnostics.errorMessage ?: "HTTP ${publishFetch.diagnostics.httpStatusCode}"}"
-                continue
-            }
-
             val publishHost = publishUrl.toHttpUrlOrNull()?.host?.lowercase() ?: publishUrl
-            val (mirrors, updateHint) = parseMirrorsFromPublishPage(
-                html = publishFetch.html,
-                publishHost = publishHost,
-            )
-            if (mirrors.isNotEmpty()) {
-                val summary = "通过 ${hop1ForumHost ?: "论坛"} -> 发布页 $publishHost 抓到 ${mirrors.size} 个最新镜像"
-                return MirrorDiscoveryResult(
-                    discoveredDomains = mirrors,
-                    sourceUrl = hop1SourceUrl ?: lastSourceUrl,
-                    publishPageUrl = publishFetch.diagnostics.finalUrl.ifBlank { publishUrl },
-                    hopSummary = summary,
-                    updatedHint = updateHint,
-                    errorMessage = null,
-                    diagnostics = publishFetch.diagnostics,
+            lastPublishHost = publishHost
+
+            // Layer 1: OkHttp 快通道（剥离站内 Referer 与 Sec-Fetch-Site）
+            val publishFetch = httpClient.getExternalHtml(publishUrl)
+            lastDiagnostics = publishFetch.diagnostics
+            lastPublishHttpCode = publishFetch.diagnostics.httpStatusCode
+
+            if (publishFetch.isSuccessful && publishFetch.html.isNotBlank()) {
+                val (mirrors, updateHint) = parseMirrorsFromPublishPage(
+                    html = publishFetch.html,
+                    publishHost = publishHost,
                 )
-            } else {
-                lastError = "第二跳发布页 ($publishHost) 未解析到有效论坛镜像"
+                if (mirrors.isNotEmpty()) {
+                    return buildSuccessResult(
+                        mirrors = mirrors,
+                        existingMirrorSet = existingMirrorSet,
+                        hop1ForumHost = hop1ForumHost ?: "论坛",
+                        hop1SourceUrl = hop1SourceUrl ?: lastSourceUrl,
+                        publishHost = publishHost,
+                        publishFinalUrl = publishFetch.diagnostics.finalUrl.ifBlank { publishUrl },
+                        channel = "OkHttp",
+                        httpStatusCode = publishFetch.diagnostics.httpStatusCode,
+                        updateHint = updateHint,
+                        diagnostics = publishFetch.diagnostics,
+                    )
+                }
             }
+
+            // Layer 2: 离屏无头 WebView JS 兜底（应对 JS 动态写入或轻度质询页）
+            val rendered = webViewMirrorFallback.fetchRenderedPage(publishUrl)
+            if (rendered != null) {
+                val (wvMirrors, wvHint) = parseMirrorsFromWebViewPayload(
+                    outerHtml = rendered.outerHtml,
+                    innerText = rendered.innerText,
+                    anchorLines = rendered.anchorLines,
+                    publishHost = publishHost,
+                )
+                if (wvMirrors.isNotEmpty()) {
+                    return buildSuccessResult(
+                        mirrors = wvMirrors,
+                        existingMirrorSet = existingMirrorSet,
+                        hop1ForumHost = hop1ForumHost ?: "论坛",
+                        hop1SourceUrl = hop1SourceUrl ?: lastSourceUrl,
+                        publishHost = publishHost,
+                        publishFinalUrl = publishUrl,
+                        channel = "WebView",
+                        httpStatusCode = lastPublishHttpCode,
+                        updateHint = wvHint,
+                        diagnostics = publishFetch.diagnostics,
+                    )
+                }
+            }
+
+            lastError = "发布页 $publishHost (HTTP $lastPublishHttpCode) 未提取到镜像"
         }
 
+        val failText = "镜像抓取失败：发布页 $lastPublishHost (HTTP $lastPublishHttpCode) 未提取到镜像"
         return MirrorDiscoveryResult(
             discoveredDomains = emptyList(),
             sourceUrl = hop1SourceUrl ?: lastSourceUrl,
             publishPageUrl = publishCandidates.firstOrNull(),
-            hopSummary = "通过 ${hop1ForumHost ?: "论坛"} -> 发布页 ${publishCandidates.firstOrNull()}（第二跳未提取到镜像）",
+            hopSummary = failText,
             updatedHint = null,
-            errorMessage = lastError ?: "第二跳未能从发布页提取到有效论坛镜像",
+            channel = "OkHttp+WebView",
+            httpStatusCode = lastPublishHttpCode,
+            errorMessage = lastError ?: failText,
             diagnostics = lastDiagnostics,
         )
     }
 
+    private fun buildSuccessResult(
+        mirrors: List<String>,
+        existingMirrorSet: Set<String>,
+        hop1ForumHost: String,
+        hop1SourceUrl: String,
+        publishHost: String,
+        publishFinalUrl: String,
+        channel: String,
+        httpStatusCode: Int,
+        updateHint: String?,
+        diagnostics: NetworkDiagnostics?,
+    ): MirrorDiscoveryResult {
+        val newSet = mirrors.map { it.lowercase() }.toSet()
+        val isUnchanged = existingMirrorSet.isNotEmpty() && existingMirrorSet == newSet
+        val summary = if (isUnchanged) {
+            "通过 $hop1ForumHost -> 发布页 $publishHost [$channel] 抓到 ${mirrors.size} 个镜像（与现有地址相同，无新增）"
+        } else {
+            "通过 $hop1ForumHost -> 发布页 $publishHost [$channel] 抓到 ${mirrors.size} 个新镜像（已替换旧地址）"
+        }
+        return MirrorDiscoveryResult(
+            discoveredDomains = mirrors,
+            sourceUrl = hop1SourceUrl,
+            publishPageUrl = publishFinalUrl,
+            hopSummary = summary,
+            updatedHint = updateHint,
+            channel = channel,
+            httpStatusCode = httpStatusCode,
+            isUnchanged = isUnchanged,
+            errorMessage = null,
+            diagnostics = diagnostics,
+        )
+    }
+
     /**
-     * 优先轮询已知可用镜像（当前激活镜像排第一），永久主站 https://t66y.com 放最后兜底。
+     * 优先轮询已知可用动态镜像（当前激活镜像排第一），永久主站 https://t66y.com 放最后兜底。
      */
     private fun buildForumCandidateOrder(): List<String> {
         val state = domainManager.domainState.value
@@ -170,7 +254,6 @@ class MirrorDiscoveryParser(
         val fallback = LinkedHashSet<String>()
         val plainText = contentRoot.text()
 
-        // 1. 优先从“第三，发布页”/“发布页”锚点附近文本提取
         publishAnchorRegex.findAll(plainText).forEach { match ->
             val start = match.range.first
             val end = (match.range.last + 260).coerceAtMost(plainText.length)
@@ -178,7 +261,6 @@ class MirrorDiscoveryParser(
             extractCandidateUrlsFromText(window, excludeForumHost, prioritized, isPublishPage = true)
         }
 
-        // 2. 遍历正文 <a> 标签（先查文本/周边含“发布页”的，再兜底收集其余合法外链）
         contentRoot.select("a[href]").forEach { a ->
             val unwrapped = HtmlParseUtils.unwrapRedirectUrl(a.attr("href"))
             val contextText = "${a.parent()?.text().orEmpty()} ${a.text()}"
@@ -191,14 +273,12 @@ class MirrorDiscoveryParser(
             extractCandidateUrlsFromText(a.text(), excludeForumHost, targetSet, isPublishPage = true)
         }
 
-        // 3. 兜底扫描正文纯文本
         extractCandidateUrlsFromText(plainText, excludeForumHost, fallback, isPublishPage = true)
-
         return (prioritized + fallback).toList()
     }
 
     /**
-     * 第二跳解析：从动态发布页 HTML 中提取“访问本站”区块下的“最新地址一/二/三”论坛镜像域名。
+     * 第二跳解析（Layer 1 OkHttp）：同时扫描页面正文、`<a>` 链接和 `<script>` 代码块。
      */
     internal fun parseMirrorsFromPublishPage(
         html: String,
@@ -208,7 +288,11 @@ class MirrorDiscoveryParser(
         val prioritized = LinkedHashSet<String>()
         val secondary = LinkedHashSet<String>()
 
-        // 1. 优先定位“访问本站”/“訪問本站”所属容器区块
+        // 1. 宽松正则扫描全页纯文本中的“最新地址一~五 / 1~5”
+        val bodyText = doc.body()?.text().orEmpty()
+        extractByLatestAddressRegex(bodyText, publishHost, prioritized)
+
+        // 2. 优先定位“访问本站”/“訪問本站”所属容器区块
         val visitSection = locateVisitSiteSection(doc)
         if (visitSection != null) {
             collectMirrorsFromElement(
@@ -219,7 +303,7 @@ class MirrorDiscoveryParser(
             )
         }
 
-        // 2. 若区块内未充分提取，则扫描全页 <a> 与文本（依然严格过滤测试地址/客户端/发布器/永久域名）
+        // 3. 扫描全页 <a> 与行文本
         if (prioritized.isEmpty()) {
             collectMirrorsFromElement(
                 root = doc.body() ?: doc,
@@ -229,9 +313,75 @@ class MirrorDiscoveryParser(
             )
         }
 
+        // 4. 扫描所有 <script> 代码块（应对 JS 数组/变量写入最新地址）
+        doc.select("script").forEach { scriptEl ->
+            val scriptCode = scriptEl.data()
+            if (scriptCode.isNotBlank()) {
+                extractByLatestAddressRegex(scriptCode, publishHost, prioritized)
+                if (scriptCode.contains("最新地址") || scriptCode.contains("访问本站") || scriptCode.contains("urls")) {
+                    extractCandidateUrlsFromText(scriptCode, publishHost, secondary, isPublishPage = false)
+                }
+            }
+        }
+
         val combined = (prioritized + secondary).toList()
-        val updateHint = updateHintRegex.find(doc.body()?.text().orEmpty())?.value?.trim()
+        val updateHint = updateHintRegex.find(bodyText)?.value?.trim()
         return combined to updateHint
+    }
+
+    /**
+     * 第二跳解析（Layer 2 WebView）：综合解析渲染后的 outerHtml、innerText 与所有 a[href]。
+     */
+    internal fun parseMirrorsFromWebViewPayload(
+        outerHtml: String,
+        innerText: String,
+        anchorLines: List<String>,
+        publishHost: String,
+    ): Pair<List<String>, String?> {
+        val prioritized = LinkedHashSet<String>()
+        val secondary = LinkedHashSet<String>()
+
+        if (outerHtml.isNotBlank()) {
+            val (htmlMirrors, _) = parseMirrorsFromPublishPage(outerHtml, publishHost)
+            prioritized.addAll(htmlMirrors)
+        }
+
+        extractByLatestAddressRegex(innerText, publishHost, prioritized)
+        innerText.lines().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isBlank() || isExcludedMirrorLabel(line, line)) return@forEach
+            if (isExplicitLatestAddressLabel(line)) {
+                extractCandidateUrlsFromText(line, publishHost, prioritized, isPublishPage = false)
+            }
+        }
+
+        anchorLines.forEach { entry ->
+            val parts = entry.split(" ||| ", limit = 2)
+            val linkText = parts.getOrNull(0).orEmpty().trim()
+            val href = HtmlParseUtils.unwrapRedirectUrl(parts.getOrNull(1).orEmpty().trim())
+            if (isExcludedMirrorLabel(linkText, linkText)) return@forEach
+            val targetSink = if (isExplicitLatestAddressLabel(linkText)) prioritized else secondary
+            extractCandidateUrlsFromText(href, publishHost, targetSink, isPublishPage = false)
+            extractCandidateUrlsFromText(linkText, publishHost, targetSink, isPublishPage = false)
+        }
+
+        val combined = (prioritized + secondary).toList()
+        val updateHint = updateHintRegex.find(innerText)?.value?.trim()
+        return combined to updateHint
+    }
+
+    private fun extractByLatestAddressRegex(
+        text: String,
+        publishHost: String,
+        sink: MutableSet<String>,
+    ) {
+        if (text.isBlank()) return
+        latestAddressLineRegex.findAll(text).forEach { match ->
+            val host = match.groupValues[1].lowercase().trimEnd('.')
+            if (isValidCandidateHost(host, publishHost, isPublishPage = false)) {
+                DomainPreferences.normalizeBaseUrl("https://$host")?.let { sink.add(it) }
+            }
+        }
     }
 
     private fun locateVisitSiteSection(doc: Document): Element? {
@@ -242,13 +392,12 @@ class MirrorDiscoveryParser(
             }
 
         for (heading in headings) {
-            // 向上寻找包含至少 2 个链接但又不至于太大（不含客户端/发布器全页）的最近容器
             var current: Element? = heading.parent()
             var depth = 0
             while (current != null && depth < 4) {
                 val linksCount = current.select("a[href]").size
                 val text = current.text()
-                if (linksCount >= 2 && text.length <= 2000) {
+                if (linksCount >= 2 && text.length <= 2400) {
                     return current
                 }
                 current = current.parent()
@@ -264,12 +413,10 @@ class MirrorDiscoveryParser(
         prioritized: MutableSet<String>,
         secondary: MutableSet<String>,
     ) {
-        // 先处理所有 <a> 链接，结合链接文案及其紧邻容器文案判定是否为“最新地址”或需排除项
         root.select("a[href]").forEach { a ->
             val href = HtmlParseUtils.unwrapRedirectUrl(a.attr("href"))
             val linkText = a.text().trim()
             val rowText = (a.closest("li, tr, p, div")?.text() ?: linkText).trim()
-            val labelContext = "$linkText $rowText"
 
             if (isExcludedMirrorLabel(linkText, rowText)) {
                 return@forEach
@@ -279,21 +426,10 @@ class MirrorDiscoveryParser(
                 (rowText.length <= 120 && isExplicitLatestAddressLabel(rowText))
 
             val targetSink = if (isExplicitLatest) prioritized else secondary
-            extractCandidateUrlsFromText(
-                text = href,
-                excludeForumHost = publishHost,
-                sink = targetSink,
-                isPublishPage = false,
-            )
-            extractCandidateUrlsFromText(
-                text = linkText,
-                excludeForumHost = publishHost,
-                sink = targetSink,
-                isPublishPage = false,
-            )
+            extractCandidateUrlsFromText(href, publishHost, targetSink, isPublishPage = false)
+            extractCandidateUrlsFromText(linkText, publishHost, targetSink, isPublishPage = false)
         }
 
-        // 兜底按行扫描纯文本（防止发布页中某些最新地址不是 <a> 标签）
         val lines = root.html()
             .replace(Regex("""<(?:br|/p|/div|/li|/tr)\b[^>]*>""", RegexOption.IGNORE_CASE), "\n")
             .let { Jsoup.parse(it).text() }
@@ -303,14 +439,8 @@ class MirrorDiscoveryParser(
             val line = rawLine.trim()
             if (line.isBlank()) continue
             if (isExcludedMirrorLabel(line, line)) continue
-            val isExplicit = isExplicitLatestAddressLabel(line)
-            if (isExplicit) {
-                extractCandidateUrlsFromText(
-                    text = line,
-                    excludeForumHost = publishHost,
-                    sink = prioritized,
-                    isPublishPage = false,
-                )
+            if (isExplicitLatestAddressLabel(line)) {
+                extractCandidateUrlsFromText(line, publishHost, prioritized, isPublishPage = false)
             }
         }
     }
@@ -322,6 +452,8 @@ class MirrorDiscoveryParser(
             text.contains("地址一") ||
             text.contains("地址二") ||
             text.contains("地址三") ||
+            text.contains("地址四") ||
+            text.contains("地址五") ||
             text.contains("备用地址") ||
             text.contains("備用地址") ||
             text.contains("免翻")
@@ -330,48 +462,23 @@ class MirrorDiscoveryParser(
     private fun isExcludedMirrorLabel(linkText: String, rowText: String): Boolean {
         val checkShort = linkText.lowercase()
         val excludedInLink = listOf(
-            "测试地址",
-            "測試地址",
-            "测速",
-            "測速",
-            "永久域名",
-            "永久地址",
-            "地址发布器",
-            "地址發布器",
-            "发布器",
-            "發布器",
-            "客户端",
-            "客戶端",
-            "下载",
-            "下載",
-            "app",
-            "ios",
-            "android",
-            "windows",
-            "mac",
-            "教程",
-            "邮箱",
-            "郵箱",
-            "邮件",
-            "郵件",
-            "telegram",
-            "电报",
-            "電報",
+            "测试地址", "測試地址", "测速", "測速",
+            "永久域名", "永久地址",
+            "地址发布器", "地址發布器", "发布器", "發布器",
+            "客户端", "客戶端", "下载", "下載",
+            "app", "ios", "android", "windows", "mac",
+            "教程", "邮箱", "郵箱", "邮件", "郵件",
+            "telegram", "电报", "電報",
         )
         if (excludedInLink.any { checkShort.contains(it) }) return true
 
-        // 若单行较短且明确标示为测试地址 / 永久域名 / 发布器 / 客户端，同样过滤
         if (rowText.length <= 80) {
             val checkRow = rowText.lowercase()
             val excludedRowKeywords = listOf(
-                "测试地址",
-                "測試地址",
-                "永久域名",
-                "永久地址",
-                "地址发布器",
-                "地址發布器",
-                "客户端",
-                "客戶端",
+                "测试地址", "測試地址",
+                "永久域名", "永久地址",
+                "地址发布器", "地址發布器",
+                "客户端", "客戶端",
             )
             if (excludedRowKeywords.any { checkRow.contains(it) }) return true
         }
@@ -399,12 +506,15 @@ class MirrorDiscoveryParser(
         isPublishPage: Boolean,
     ): Boolean {
         if (host.length < 4 || !host.contains('.')) return false
+        val tld = host.substringAfterLast('.')
+        if (tld.length !in 2..10 || !tld.all { it in 'a'..'z' }) return false
+        // 排除常见文件扩展名被误匹配为域名（如 index.html / jquery.min.js / style.css）
+        if (tld in IGNORED_FILE_EXTENSIONS) return false
         if (host == "t66y.com" || host == "www.t66y.com") return false
         if (excludeHost.isNotBlank() && (host == excludeHost || host.endsWith(".$excludeHost"))) {
             return false
         }
 
-        // 第一跳发布页不应重复选中已知论坛镜像自身
         if (isPublishPage && domainManager.isKnownSiteHost(host)) {
             return false
         }
@@ -462,5 +572,12 @@ class MirrorDiscoveryParser(
             "mega.nz",
         )
         return commonBlocked.none { host == it || host.contains(it) }
+    }
+
+    companion object {
+        private val IGNORED_FILE_EXTENSIONS = setOf(
+            "js", "css", "html", "htm", "php", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+            "json", "xml", "txt", "apk", "ipa", "zip", "rar", "exe", "dmg", "woff", "ttf", "map",
+        )
     }
 }
