@@ -1,5 +1,6 @@
 package com.tt66yy.reader.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -33,4 +34,6 @@ data class HistoryEntity(
     val savedChunkIndex: Int? = null,
     val savedScrollOffset: Int? = null,
     val savedLoadedPages: Int? = null,
+    @ColumnInfo(defaultValue = "0")
+    val isBookmarked: Boolean = false,
 )

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -118,6 +119,13 @@ fun HistoryBottomSheet(
 
     val hasActiveFilter = selectedFid != null || selectedDate != null
     val hasAnyHistoryOverall = items.isNotEmpty() || availableDates.isNotEmpty()
+    val totalCount = items.size
+    val bookmarkedCount = remember(items) { items.count { it.isBookmarked } }
+    val headerTitle = if (bookmarkedCount > 0) {
+        "浏览历史 ($totalCount 条 · 含 $bookmarkedCount 个书签)"
+    } else {
+        "浏览历史 ($totalCount 条)"
+    }
 
     FloatingModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -133,10 +141,13 @@ fun HistoryBottomSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "浏览历史（${items.size} 条）",
+                text = headerTitle,
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             TextButton(
                 onClick = { showClearConfirmDialog = true },
@@ -298,7 +309,7 @@ fun HistoryBottomSheet(
     if (showClearConfirmDialog) {
         DreamyConfirmDialog(
             title = "清空浏览历史",
-            message = "确定要清空全部浏览历史及已保存的纯文阅读进度吗？此操作不可撤销。",
+            message = "确定要清空所有未加书签的历史记录吗？（已加书签的帖子将继续保留置顶）",
             confirmText = "确认清空",
             isDestructive = true,
             onConfirm = {
@@ -334,7 +345,7 @@ private fun HistoryItemCard(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // 第一行：顶部栏（所有卡片统一左对齐：版块简称胶囊 + 浏览时间 | 已读进度徽章 + × 删除）
+            // 第一行：顶部栏（所有卡片统一左对齐：版块简称胶囊 + 浏览时间 | 已读进度徽章 + 书签标 + × 删除）
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -374,6 +385,15 @@ private fun HistoryItemCard(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )
                     }
+                }
+
+                if (item.isBookmarked) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bookmark,
+                        contentDescription = "已加书签",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
 
                 IconButton(

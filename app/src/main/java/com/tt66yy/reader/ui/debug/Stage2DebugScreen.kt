@@ -58,6 +58,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -188,6 +190,7 @@ fun Stage2DebugScreen(
         BackHandler { viewModel.closeThreadDetail() }
         ThreadDetailDebugView(
             thread = uiState.activeDetailThread!!,
+            isBookmarked = uiState.isActiveDetailBookmarked,
             isLoading = uiState.isLoadingDetail,
             isLoadingMoreAuthorPages = uiState.isLoadingMoreAuthorPages,
             isRestoringReadingPosition = uiState.isRestoringReadingPosition,
@@ -195,6 +198,7 @@ fun Stage2DebugScreen(
             detail = uiState.threadDetail,
             btDownloadStages = uiState.btDownloadStages,
             onBack = viewModel::closeThreadDetail,
+            onToggleBookmark = viewModel::toggleActiveDetailBookmark,
             onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!, forceReload = true) },
             onLoadNextAuthorChunk = viewModel::loadNextAuthorChunk,
             onSaveReadingProgress = viewModel::saveTextReadingProgress,
@@ -1367,6 +1371,7 @@ private fun BoardSearchDebugPane(
 @Composable
 private fun ThreadDetailDebugView(
     thread: ThreadSummary,
+    isBookmarked: Boolean,
     isLoading: Boolean,
     isLoadingMoreAuthorPages: Boolean,
     isRestoringReadingPosition: Boolean,
@@ -1374,6 +1379,7 @@ private fun ThreadDetailDebugView(
     detail: ThreadDetail?,
     btDownloadStages: Map<String, BtDownloadStage>,
     onBack: () -> Unit,
+    onToggleBookmark: () -> Unit,
     onReload: () -> Unit,
     onLoadNextAuthorChunk: () -> Unit,
     onSaveReadingProgress: (tid: String, fid: Int, percent: Int, chunkIndex: Int, scrollOffset: Int, loadedPages: Int) -> Unit,
@@ -1539,25 +1545,44 @@ private fun ThreadDetailDebugView(
                 IconButton(onClick = onBack) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                 }
-                Column(modifier = Modifier.weight(1f)) {
+                val effectiveFid = detail?.fid ?: thread.fid
+                val effectiveTid = detail?.tid ?: thread.tid
+                val board = BoardType.fromFid(effectiveFid)
+                val effectiveMode = detail?.detailMode ?: board.detailMode
+                val showBookmarkButton = effectiveMode == DetailMode.TEXT_READER
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = if (showBookmarkButton) 0.dp else 8.dp),
+                ) {
                     Text(
                         text = detail?.title?.ifBlank { thread.title } ?: thread.title,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val effectiveFid = detail?.fid ?: thread.fid
-                    val effectiveTid = detail?.tid ?: thread.tid
-                    val board = BoardType.fromFid(effectiveFid)
-                    val modeLabel = detail?.detailMode?.label ?: board.detailMode.label
                     Text(
-                        text = "tid=$effectiveTid | ${board.shortTitle} fid=$effectiveFid | $modeLabel",
+                        text = "tid=$effectiveTid | ${board.shortTitle} fid=$effectiveFid | ${effectiveMode.label}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onReload) {
-                    Icon(Icons.Default.Refresh, contentDescription = "重新抓取")
+                if (showBookmarkButton) {
+                    IconButton(onClick = onToggleBookmark) {
+                        Icon(
+                            imageVector = if (isBookmarked) {
+                                Icons.Rounded.Bookmark
+                            } else {
+                                Icons.Rounded.BookmarkBorder
+                            },
+                            contentDescription = if (isBookmarked) "取消书签" else "加入书签",
+                            tint = if (isBookmarked) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
             }
 
@@ -1722,15 +1747,35 @@ private fun ThreadDetailDebugView(
                                     )
                                 }
                             } else if (!detail.hasMoreTextToReveal) {
-                                Text(
-                                    text = "— 已加载全部楼主楼层，下面没有了 —",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 12.dp),
-                                )
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "— 已加载全部楼主楼层，下面没有了 —",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    TextButton(
+                                        onClick = onReload,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "刷新检查连载新楼层",
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else if (detail.stitchedText.isNotBlank()) {

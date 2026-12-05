@@ -16,6 +16,7 @@ import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
+import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -99,6 +101,7 @@ data class Stage2DebugUiState(
     val searchResult: SearchResult? = null,
     // 详情调试页状态
     val activeDetailThread: ThreadSummary? = null,
+    val isActiveDetailBookmarked: Boolean = false,
     val isLoadingDetail: Boolean = false,
     val isLoadingMoreAuthorPages: Boolean = false,
     val isRestoringReadingPosition: Boolean = false,
@@ -137,6 +140,7 @@ class Stage2DebugViewModel(
 
     private val historyFilterFidFlow = MutableStateFlow<Int?>(null)
     private val historyFilterDateFlow = MutableStateFlow<String?>(null)
+    private val activeDetailTidFlow = MutableStateFlow<String?>(null)
 
     val thumbnailStore: ThumbnailStore
         get() = repository.thumbnailStore
@@ -215,6 +219,19 @@ class Stage2DebugViewModel(
             repository.observeAvailableHistoryDates().collect { dates ->
                 _uiState.update { it.copy(availableHistoryDates = dates) }
             }
+        }
+        viewModelScope.launch {
+            activeDetailTidFlow
+                .flatMapLatest { tid ->
+                    if (tid.isNullOrBlank()) {
+                        flowOf(false)
+                    } else {
+                        repository.observeIsBookmarked(tid)
+                    }
+                }
+                .collect { bookmarked ->
+                    _uiState.update { it.copy(isActiveDetailBookmarked = bookmarked) }
+                }
         }
         loadBoardPage(board = BoardType.LITERATURE, page = 1, forceRefresh = false)
     }
@@ -470,15 +487,52 @@ class Stage2DebugViewModel(
 
     fun deleteHistoryItem(tid: String) {
         viewModelScope.launch {
-            repository.deleteHistoryItem(tid)
+            repository.deleteHistoryByTid(tid)
         }
     }
 
     fun clearAllHistory() {
         viewModelScope.launch {
-            repository.clearAllHistory()
-            resetHistoryFilters()
-            _uiState.update { it.copy(statusBanner = "已清空全部浏览历史") }
+            val deletedCount = repository.clearHistory()
+            if (deletedCount > 0) {
+                resetHistoryFilters()
+                _uiState.update { it.copy(statusBanner = "已清空 $deletedCount 条未加书签的历史记录") }
+            } else {
+                _uiState.update {
+                    it.copy(statusBanner = "当前均为书签帖，如需移除请点击卡片右上角 ×")
+                }
+            }
+        }
+    }
+
+    fun toggleActiveDetailBookmark() {
+        val state = _uiState.value
+        val thread = state.activeDetailThread ?: return
+        val detail = state.threadDetail
+        val effectiveFid = detail?.fid ?: thread.fid
+        val effectiveMode = detail?.detailMode ?: BoardType.fromFid(effectiveFid).detailMode
+        if (effectiveMode != DetailMode.TEXT_READER) return
+
+        val targetBookmarked = !state.isActiveDetailBookmarked
+        val previewSnapshot = state.previews[thread.tid] ?: state.authorPreviews[thread.tid]
+        viewModelScope.launch {
+            val actualBookmarked = repository.toggleBookmark(
+                tid = thread.tid,
+                isBookmarked = targetBookmarked,
+                fallbackThread = thread,
+                fallbackDetail = detail,
+                fallbackPreview = previewSnapshot,
+            )
+            _uiState.update {
+                it.copy(
+                    isActiveDetailBookmarked = actualBookmarked,
+                    statusBanner = if (actualBookmarked) {
+                        "已加入书签，已在历史中置顶"
+                    } else {
+                        "已取消书签"
+                    },
+                )
+            }
         }
     }
 
@@ -523,6 +577,7 @@ class Stage2DebugViewModel(
     fun openThreadDetail(thread: ThreadSummary, forceReload: Boolean = false) {
         detailLoadJob?.cancel()
         loadMoreJob?.cancel()
+        activeDetailTidFlow.value = thread.tid
         val previewSnapshot = _uiState.value.previews[thread.tid] ?: _uiState.value.authorPreviews[thread.tid]
         val isTextBoard = T66yRepository.isTextProgressTrackableBoard(thread.fid)
 
@@ -626,10 +681,12 @@ class Stage2DebugViewModel(
     fun closeThreadDetail() {
         detailLoadJob?.cancel()
         loadMoreJob?.cancel()
+        activeDetailTidFlow.value = null
         closeAuthorThreadsSheet()
         _uiState.update {
             it.copy(
                 activeDetailThread = null,
+                isActiveDetailBookmarked = false,
                 isLoadingDetail = false,
                 isLoadingMoreAuthorPages = false,
                 isRestoringReadingPosition = false,

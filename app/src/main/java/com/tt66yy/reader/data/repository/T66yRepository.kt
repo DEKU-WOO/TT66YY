@@ -61,6 +61,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -399,12 +400,15 @@ class T66yRepository(
     fun observeAvailableHistoryDates(): Flow<List<HistoryDateCount>> =
         historyDao.observeAvailableDates()
 
+    fun observeIsBookmarked(tid: String): Flow<Boolean> =
+        historyDao.observeIsBookmarked(tid).map { it == true }
+
     suspend fun getHistoryByTid(tid: String): HistoryEntity? = withContext(Dispatchers.IO) {
         historyDao.getByTid(tid)
     }
 
     /**
-     * 写入或刷新浏览历史（严格保留该 tid 已有的阅读进度字段，绝不覆盖回 null）。
+     * 写入或刷新浏览历史（严格保留该 tid 已有的阅读进度与书签状态，绝不覆盖重置）。
      */
     suspend fun recordBrowsingHistory(
         thread: ThreadSummary,
@@ -436,8 +440,56 @@ class T66yRepository(
                 savedChunkIndex = existing?.savedChunkIndex,
                 savedScrollOffset = existing?.savedScrollOffset,
                 savedLoadedPages = existing?.savedLoadedPages,
+                isBookmarked = existing?.isBookmarked ?: false,
             ),
         )
+    }
+
+    /**
+     * 切换帖子书签状态：
+     * - 若该 tid 已存在于历史记录，直接更新 isBookmarked；
+     * - 若尚未写入历史记录且目标是加入书签，先补写基础历史快照并置 isBookmarked = true；
+     * - 返回最新书签状态。
+     */
+    suspend fun toggleBookmark(
+        tid: String,
+        isBookmarked: Boolean,
+        fallbackThread: ThreadSummary? = null,
+        fallbackDetail: ThreadDetail? = null,
+        fallbackPreview: ThreadPreview? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val existing = historyDao.getByTid(tid)
+        if (existing != null) {
+            historyDao.updateBookmark(tid = tid, isBookmarked = isBookmarked)
+            return@withContext isBookmarked
+        }
+        if (isBookmarked && fallbackThread != null) {
+            val now = System.currentTimeMillis()
+            val visitDate = formatVisitDate(now)
+            val resolvedThumb = fallbackPreview?.previewImages?.firstOrNull()?.takeIf { it.isNotBlank() }
+            val resolvedSummary = fallbackPreview?.textSummary?.takeIf { it.isNotBlank() }
+                ?: fallbackDetail?.stitchedText?.take(120)?.takeIf { it.isNotBlank() }
+            val resolvedUrl = fallbackThread.relativeUrl.takeIf { it.isNotBlank() }
+                ?: "read.php?tid=$tid"
+            historyDao.upsert(
+                HistoryEntity(
+                    tid = tid,
+                    fid = fallbackDetail?.fid ?: fallbackThread.fid,
+                    title = fallbackDetail?.title?.ifBlank { fallbackThread.title }
+                        ?: fallbackThread.title.ifBlank { "未命名帖子" },
+                    author = fallbackDetail?.author?.ifBlank { fallbackThread.author }
+                        ?: fallbackThread.author,
+                    threadUrl = resolvedUrl,
+                    thumbnailUrl = resolvedThumb,
+                    summarySnippet = resolvedSummary,
+                    visitedAt = now,
+                    visitDate = visitDate,
+                    isBookmarked = true,
+                ),
+            )
+            return@withContext true
+        }
+        false
     }
 
     /**
@@ -461,12 +513,19 @@ class T66yRepository(
         )
     }
 
-    suspend fun deleteHistoryItem(tid: String) = withContext(Dispatchers.IO) {
+    /**
+     * 删除单条历史记录，并同步清理该帖本地正文缓存。
+     */
+    suspend fun deleteHistoryByTid(tid: String) = withContext(Dispatchers.IO) {
         historyDao.deleteByTid(tid)
+        readerTextCacheDao.deleteByTid(tid)
     }
 
-    suspend fun clearAllHistory() = withContext(Dispatchers.IO) {
-        historyDao.clearAll()
+    /**
+     * 仅清空未加书签的普通浏览记录，自动保护已加书签的帖子；返回实际清理条数。
+     */
+    suspend fun clearHistory(): Int = withContext(Dispatchers.IO) {
+        historyDao.clearHistory()
     }
 
     /**

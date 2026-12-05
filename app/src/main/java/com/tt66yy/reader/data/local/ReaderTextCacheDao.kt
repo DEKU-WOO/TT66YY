@@ -22,6 +22,9 @@ interface ReaderTextCacheDao {
     )
     suspend fun trimToMaxRows(maxRows: Int = 30): Int
 
+    @Query("DELETE FROM reader_text_cache WHERE tid = :tid")
+    suspend fun deleteByTid(tid: String)
+
     @Query("DELETE FROM reader_text_cache")
     suspend fun clearAll(): Int
 }

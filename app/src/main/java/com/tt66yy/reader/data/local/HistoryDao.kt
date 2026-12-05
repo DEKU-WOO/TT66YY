@@ -17,7 +17,7 @@ interface HistoryDao {
         SELECT * FROM browsing_history
         WHERE (:fid IS NULL OR fid = :fid)
           AND (:visitDate IS NULL OR visitDate = :visitDate)
-        ORDER BY visitedAt DESC
+        ORDER BY isBookmarked DESC, visitedAt DESC
         """,
     )
     fun observeHistory(fid: Int?, visitDate: String?): Flow<List<HistoryEntity>>
@@ -35,8 +35,14 @@ interface HistoryDao {
     @Query("SELECT * FROM browsing_history WHERE tid = :tid LIMIT 1")
     suspend fun getByTid(tid: String): HistoryEntity?
 
+    @Query("SELECT isBookmarked FROM browsing_history WHERE tid = :tid LIMIT 1")
+    fun observeIsBookmarked(tid: String): Flow<Boolean?>
+
     @Upsert
     suspend fun upsert(entity: HistoryEntity)
+
+    @Query("UPDATE browsing_history SET isBookmarked = :isBookmarked WHERE tid = :tid")
+    suspend fun updateBookmark(tid: String, isBookmarked: Boolean): Int
 
     @Query(
         """
@@ -59,6 +65,6 @@ interface HistoryDao {
     @Query("DELETE FROM browsing_history WHERE tid = :tid")
     suspend fun deleteByTid(tid: String)
 
-    @Query("DELETE FROM browsing_history")
-    suspend fun clearAll()
+    @Query("DELETE FROM browsing_history WHERE isBookmarked = 0")
+    suspend fun clearHistory(): Int
 }
