@@ -1,5 +1,6 @@
 package com.tt66yy.reader.data.repository
 
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.PreviewCacheDao
 import com.tt66yy.reader.data.local.PreviewCacheEntity
 import com.tt66yy.reader.data.model.ThreadPreview
@@ -122,13 +123,14 @@ class PreviewPrefetchManager(
         threads: List<ThreadSummary>,
     ) {
         if (fid != activeBoardFid || page != activePage) return
-        if (threads.isEmpty() || isCircuitOpen()) return
+        val snapshot = threads.toList()
+        if (snapshot.isEmpty() || isCircuitOpen()) return
 
         val start = firstVisibleIndex.coerceAtLeast(0)
-        val end = (lastVisibleIndex + VIEWPORT_LOOKAHEAD).coerceAtMost(threads.lastIndex)
+        val end = (lastVisibleIndex + VIEWPORT_LOOKAHEAD).coerceAtMost(snapshot.lastIndex)
         if (start > end) return
 
-        val slice = threads.subList(start, end + 1)
+        val slice = runCatching { snapshot.subList(start, end + 1) }.getOrNull() ?: return
         val added = enqueueThreadsLocked(slice)
         if (added > 0) {
             ensureWorkerRunning(fid, page)
@@ -284,8 +286,8 @@ class PreviewPrefetchManager(
             freshlyFetchedTids.value = freshlyFetchedTids.value + tid
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
-            // 后台预览预取失败静默容错，保留 [未完成] 以便后续续传
+        } catch (e: Exception) {
+            AppLogger.e("Prefetch", "预览预取异常 tid=$tid", e)
         } finally {
             inFlightSet.remove(tid)
             _inFlightTids.value = inFlightSet.toSet()

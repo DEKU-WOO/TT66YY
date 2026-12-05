@@ -1,6 +1,7 @@
 package com.tt66yy.reader.data.webdav
 
 import android.os.SystemClock
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.WebDavConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -94,6 +95,7 @@ class WebDavClient {
                 message = "连接成功（HTTP $propCode · ${elapsedMs}ms），目标目录 $folderPath 已就绪",
             )
         } catch (e: WebDavHttpException) {
+            AppLogger.e("WebDAV", "testConnection HTTP error: ${e.message}")
             val elapsedMs = SystemClock.elapsedRealtime() - startMs
             WebDavTestResult(
                 success = false,
@@ -102,6 +104,7 @@ class WebDavClient {
                 message = "连接失败（${elapsedMs}ms）：${e.message}",
             )
         } catch (e: Exception) {
+            AppLogger.e("WebDAV", "testConnection exception", e)
             val elapsedMs = SystemClock.elapsedRealtime() - startMs
             WebDavTestResult(
                 success = false,
@@ -157,6 +160,7 @@ class WebDavClient {
                 message = "已归档至飞牛 $remoteLogicalPath",
             )
         } catch (e: WebDavHttpException) {
+            AppLogger.e("WebDAV", "uploadTorrent HTTP error ($remoteLogicalPath): ${e.message}")
             WebDavUploadResult(
                 success = false,
                 remotePath = remoteLogicalPath,
@@ -164,6 +168,7 @@ class WebDavClient {
                 message = e.message ?: "HTTP ${e.statusCode}",
             )
         } catch (e: Exception) {
+            AppLogger.e("WebDAV", "uploadTorrent exception ($remoteLogicalPath)", e)
             WebDavUploadResult(
                 success = false,
                 remotePath = remoteLogicalPath,

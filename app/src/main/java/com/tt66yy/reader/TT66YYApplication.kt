@@ -8,6 +8,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.CacheMaintenanceManager
 import com.tt66yy.reader.di.AppContainer
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,7 @@ class TT66YYApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.installCrashHandler(this)
         appContainer = AppContainer(this)
 
         // 冷启动后台静默检查全动态镜像

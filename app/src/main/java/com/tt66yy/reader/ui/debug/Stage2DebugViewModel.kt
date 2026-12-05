@@ -1,11 +1,14 @@
 package com.tt66yy.reader.ui.debug
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheDashboardStats
 import com.tt66yy.reader.data.local.CachePolicyConfig
+import com.tt66yy.reader.data.local.LogSummaryState
 import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardType
@@ -21,12 +24,15 @@ import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.LoginProbeResult
 import com.tt66yy.reader.data.network.NetworkClientFactory
 import com.tt66yy.reader.data.repository.T66yRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class DebugSubMode(val label: String) {
@@ -58,6 +64,10 @@ data class SettingsSheetUiState(
     val cacheStats: CacheDashboardStats = CacheDashboardStats(),
     val isCleaningCache: Boolean = false,
     val cacheFeedback: String? = null,
+    // 第四段：运行与崩溃日志
+    val logSummary: LogSummaryState = LogSummaryState(),
+    val isExportingLogs: Boolean = false,
+    val logFeedback: String? = null,
 )
 
 data class Stage2DebugUiState(
@@ -254,6 +264,7 @@ class Stage2DebugViewModel(
     }
 
     fun selectBoard(board: BoardType) {
+        AppLogger.i("Board", "Switch board -> ${board.shortTitle}(fid=${board.fid})")
         _uiState.update {
             it.copy(
                 selectedBoard = board,
@@ -308,24 +319,36 @@ class Stage2DebugViewModel(
                     statusBanner = null,
                 )
             }
-            val result = repository.fetchBoardPage(
-                board = board,
-                page = page,
-                forceRefresh = forceRefresh,
-            )
-            _uiState.update {
-                val failover = result.diagnostics.failoverNotice
-                it.copy(
-                    isLoadingBoard = false,
-                    isBoardFromMemoryCache = false,
-                    boardPageResult = result,
-                    previews = emptyMap(),
-                    topNoticeText = failover ?: it.topNoticeText,
-                    topNoticeToken = if (!failover.isNullOrBlank()) it.topNoticeToken + 1L else it.topNoticeToken,
-                    statusBanner = failover ?: it.statusBanner,
+            try {
+                val result = repository.fetchBoardPage(
+                    board = board,
+                    page = page,
+                    forceRefresh = forceRefresh,
                 )
+                _uiState.update {
+                    val failover = result.diagnostics.failoverNotice
+                    it.copy(
+                        isLoadingBoard = false,
+                        isBoardFromMemoryCache = false,
+                        boardPageResult = result,
+                        previews = emptyMap(),
+                        topNoticeText = failover ?: it.topNoticeText,
+                        topNoticeToken = if (!failover.isNullOrBlank()) it.topNoticeToken + 1L else it.topNoticeToken,
+                        statusBanner = failover ?: it.statusBanner,
+                    )
+                }
+                bindPreviewsAndPrefetch(board.fid, result.currentPage, result.threads)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppLogger.e("Board", "加载版块失败 fid=${board.fid} page=$page", e)
+                _uiState.update {
+                    it.copy(
+                        isLoadingBoard = false,
+                        statusBanner = "加载版块异常：${e.message ?: e.javaClass.simpleName}",
+                    )
+                }
             }
-            bindPreviewsAndPrefetch(board.fid, result.currentPage, result.threads)
         }
     }
 
@@ -873,6 +896,57 @@ class Stage2DebugViewModel(
 
     fun clearStatusBanner() {
         _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    // ==================== 第四段：运行与崩溃日志 ====================
+
+    fun refreshLogSummary() {
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) { AppLogger.readSummary() }
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(logSummary = summary))
+            }
+        }
+    }
+
+    fun exportLogsToDownloads(context: Context) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(settingsSheet = it.settingsSheet.copy(isExportingLogs = true, logFeedback = null))
+            }
+            val res = AppLogger.exportLogToDownloads(context)
+            val msg = res.fold(
+                onSuccess = { path -> "已导出日志至 $path" },
+                onFailure = { err ->
+                    AppLogger.e("AppLogger", "导出日志失败", err)
+                    "导出日志失败：${err.message ?: "未知错误"}"
+                },
+            )
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isExportingLogs = false,
+                        logFeedback = msg,
+                    ),
+                )
+            }
+            refreshLogSummary()
+        }
+    }
+
+    fun clearAllLogs() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { AppLogger.clearLogs() }
+            val summary = withContext(Dispatchers.IO) { AppLogger.readSummary() }
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        logSummary = summary,
+                        logFeedback = "已清空全部崩溃与运行日志",
+                    ),
+                )
+            }
+        }
     }
 
     class Factory(

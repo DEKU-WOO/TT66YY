@@ -107,6 +107,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Precision
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
@@ -287,6 +288,7 @@ fun Stage2DebugScreen(
                     onOpenSettings = {
                         viewModel.refreshCacheDashboard()
                         viewModel.verifyLoginStatus()
+                        viewModel.refreshLogSummary()
                         showSettingsSheet = true
                     },
                     onThreadClick = viewModel::openThreadDetail,
@@ -307,6 +309,7 @@ fun Stage2DebugScreen(
                     onOpenSettings = {
                         viewModel.refreshCacheDashboard()
                         viewModel.verifyLoginStatus()
+                        viewModel.refreshLogSummary()
                         showSettingsSheet = true
                     },
                     onThreadClick = viewModel::openThreadDetail,
@@ -346,6 +349,12 @@ fun Stage2DebugScreen(
             onSelectImageCacheMaxMb = viewModel::setImageCacheMaxMb,
             onCleanExpiredOnly = viewModel::cleanExpiredCacheOnly,
             onClearAllCache = viewModel::clearAllCaches,
+            onCopyLogs = {
+                val logText = AppLogger.buildClipboardLogText()
+                copyToClipboard("崩溃与运行日志", logText)
+            },
+            onExportLogs = { viewModel.exportLogsToDownloads(context) },
+            onClearLogs = viewModel::clearAllLogs,
         )
     }
 
@@ -733,7 +742,7 @@ private fun BoardListDebugPane(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val threads = pageResult?.threads.orEmpty()
+            val threads = pageResult?.threads.orEmpty().distinctBy { it.tid }
             if (threads.isEmpty() && !uiState.isLoadingBoard) {
                 item {
                     Box(
@@ -1099,7 +1108,7 @@ private fun BoardSearchDebugPane(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(result.threads, key = { it.tid }) { thread ->
+                    items(result.threads.distinctBy { it.tid }, key = { it.tid }) { thread ->
                         ThreadDebugCard(
                             thread = thread,
                             detailMode = uiState.selectedBoard.detailMode,

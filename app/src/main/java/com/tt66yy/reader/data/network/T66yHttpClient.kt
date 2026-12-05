@@ -1,6 +1,7 @@
 package com.tt66yy.reader.data.network
 
 import android.os.SystemClock
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.HtmlFetchResult
 import com.tt66yy.reader.data.model.NetworkDiagnostics
@@ -317,6 +318,7 @@ class T66yHttpClient(
                 )
             }
         } catch (e: Exception) {
+            AppLogger.e("Http", "请求异常: $originalUrl", e)
             val elapsedMs = SystemClock.elapsedRealtime() - startMs
             HtmlFetchResult(
                 html = "",

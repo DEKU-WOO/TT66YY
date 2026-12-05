@@ -102,6 +102,9 @@ fun SettingsBottomSheet(
     onSelectImageCacheMaxMb: (Int) -> Unit,
     onCleanExpiredOnly: () -> Unit,
     onClearAllCache: () -> Unit,
+    onCopyLogs: () -> Unit,
+    onExportLogs: () -> Unit,
+    onClearLogs: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scrollState = rememberScrollState()
@@ -649,6 +652,104 @@ fun SettingsBottomSheet(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("清空全部缓存", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            // ==================== 第四段：运行与崩溃日志（调试排障） ====================
+            SectionHeader(title = "4. 运行与崩溃日志（调试排障）")
+
+            val logSummary = state.logSummary
+            val crashStatusText = if (logSummary.hasCrashReport && !logSummary.lastCrashTimeText.isNullOrBlank()) {
+                "最近崩溃：${logSummary.lastCrashTimeText}"
+            } else {
+                "暂无崩溃记录"
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "运行日志 ${logSummary.runtimeLineCount} 条 | $crashStatusText",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (logSummary.hasCrashReport) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    )
+                    if (logSummary.hasCrashReport && logSummary.crashPreviewLines.isNotEmpty()) {
+                        var crashExpanded by remember { mutableStateOf(false) }
+                        Text(
+                            text = if (crashExpanded) "收起崩溃摘要 ▲" else "展开崩溃摘要（前 ${logSummary.crashPreviewLines.size} 行） ▼",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable { crashExpanded = !crashExpanded },
+                        )
+                        if (crashExpanded) {
+                            Text(
+                                text = logSummary.crashPreviewLines.joinToString("\n"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!state.logFeedback.isNullOrBlank()) {
+                Text(
+                    text = state.logFeedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onCopyLogs,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .height(36.dp),
+                ) {
+                    Text("复制最近日志", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onExportLogs,
+                    enabled = !state.isExportingLogs,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp),
+                ) {
+                    if (state.isExportingLogs) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("导出 TXT", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onClearLogs,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(0.75f)
+                        .height(36.dp),
+                ) {
+                    Text("清空", style = MaterialTheme.typography.labelSmall)
                 }
             }
 
