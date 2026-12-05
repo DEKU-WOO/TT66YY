@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -68,6 +71,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.network.PersistentCookieJar
@@ -660,11 +664,24 @@ fun SettingsBottomSheet(
             // ==================== 第四段：运行与崩溃日志（调试排障） ====================
             SectionHeader(title = "4. 运行与崩溃日志（调试排障）")
 
-            val logSummary = state.logSummary
-            val crashStatusText = if (logSummary.hasCrashReport && !logSummary.lastCrashTimeText.isNullOrBlank()) {
-                "最近崩溃：${logSummary.lastCrashTimeText}"
+            val logSnapshot = state.logSnapshot
+            val crashStatusText = if (!logSnapshot.lastCrashTime.isNullOrBlank()) {
+                "最近崩溃: ${logSnapshot.lastCrashTime}"
             } else {
                 "暂无崩溃记录"
+            }
+            val logListState = rememberLazyListState()
+            val innerLogScrollBlocker = remember(logListState) {
+                object : NestedScrollConnection {
+                    override fun onPostScroll(
+                        consumed: Offset,
+                        available: Offset,
+                        source: NestedScrollSource,
+                    ): Offset = Offset(0f, available.y)
+
+                    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+                        Velocity(0f, available.y)
+                }
             }
 
             Surface(
@@ -673,35 +690,88 @@ fun SettingsBottomSheet(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // 顶部汇总栏
                     Text(
-                        text = "运行日志 ${logSummary.runtimeLineCount} 条 | $crashStatusText",
+                        text = "运行日志 ${logSnapshot.totalCount}/${logSnapshot.maxCount} 条 | $crashStatusText",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = if (logSummary.hasCrashReport) {
+                        color = if (!logSnapshot.lastCrashTime.isNullOrBlank()) {
                             MaterialTheme.colorScheme.error
                         } else {
                             MaterialTheme.colorScheme.onSurface
                         },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
-                    if (logSummary.hasCrashReport && logSummary.crashPreviewLines.isNotEmpty()) {
-                        var crashExpanded by remember { mutableStateOf(false) }
-                        Text(
-                            text = if (crashExpanded) "收起崩溃摘要 ▲" else "展开崩溃摘要（前 ${logSummary.crashPreviewLines.size} 行） ▼",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable { crashExpanded = !crashExpanded },
-                        )
-                        if (crashExpanded) {
-                            Text(
-                                text = logSummary.crashPreviewLines.joinToString("\n"),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                    // 可手动滚动的放大日志列表区（固定 190.dp，默认视口展示约 10 条最新日志，最新置顶）
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(190.dp)
+                            .nestedScroll(innerLogScrollBlocker),
+                    ) {
+                        if (logSnapshot.entriesNewestFirst.isEmpty() && logSnapshot.lastCrashPreview.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier.matchParentSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "暂无运行日志",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                state = logListState,
+                                modifier = Modifier.matchParentSize(),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                if (!logSnapshot.lastCrashPreview.isNullOrBlank()) {
+                                    item(key = "last_crash_preview") {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.errorContainer,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "最近崩溃摘要:\n${logSnapshot.lastCrashPreview}",
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.padding(6.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                itemsIndexed(
+                                    items = logSnapshot.entriesNewestFirst,
+                                    key = { idx, line -> "${idx}_${line.hashCode()}" },
+                                ) { _, line ->
+                                    val isErrorLine = line.contains(" [E/")
+                                    Text(
+                                        text = line,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (isErrorLine) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
                         }
                     }
                 }

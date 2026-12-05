@@ -7,36 +7,41 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.tt66yy.reader.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class LogSummaryState(
-    val runtimeLineCount: Int = 0,
-    val lastCrashTimeText: String? = null,
-    val crashPreviewLines: List<String> = emptyList(),
-    val hasCrashReport: Boolean = false,
+data class LogDisplaySnapshot(
+    val totalCount: Int = 0,
+    val maxCount: Int = AppLogger.MAX_RUNTIME_LOG_ENTRIES,
+    val lastCrashTime: String? = null,
+    val lastCrashPreview: String? = null,
+    val entriesNewestFirst: List<String> = emptyList(),
 )
 
 /**
- * 全局崩溃捕获与轻量运行日志管理器：
+ * 全局崩溃捕获与轻量环形运行日志管理器：
  * - 在 `TT66YYApplication.onCreate()` 最早期注册 `Thread.setDefaultUncaughtExceptionHandler`（串联系统原有处理器）；
  * - 崩溃时同步将设备信息、App 版本号、时间及完整堆栈写入 `filesDir/logs/last_crash.txt`；
- * - 线程安全环形运行日志写入 `filesDir/logs/runtime.log`（上限 200 KB，超出自动截断保留最新部分）；
- * - 提供剪贴板安全截取（<= 25,000 字符防 TransactionTooLargeException）及导出 TXT 到 `Download/TT66YY/logs/`。
+ * - 线程安全环形运行日志严格限制上限为 200 条（`MAX_RUNTIME_LOG_ENTRIES = 200`），超限自动淘汰最早旧日志；
+ * - 暴露 `logRevision: StateFlow<Long>` 供 UI 实时感知日志更新，并以最新置顶倒序提供展示快照。
  */
 object AppLogger {
+    const val MAX_RUNTIME_LOG_ENTRIES = 200
+
     private const val LOGS_DIR_NAME = "logs"
     private const val CRASH_FILE_NAME = "last_crash.txt"
     private const val RUNTIME_FILE_NAME = "runtime.log"
-    private const val MAX_RUNTIME_LOG_BYTES = 200L * 1024L
-    private const val TRIM_TARGET_BYTES = 140 * 1024
     private const val MAX_CLIPBOARD_CHARS = 25_000
-    private const val MAX_CLIPBOARD_RUNTIME_LINES = 120
 
     private val lock = Any()
+    private val _logRevision = MutableStateFlow(0L)
+    val logRevision: StateFlow<Long> = _logRevision.asStateFlow()
 
     @Volatile
     private var appContext: Context? = null
@@ -69,54 +74,51 @@ object AppLogger {
         appendRuntimeLog("E", tag, message, throwable)
     }
 
-    fun readSummary(): LogSummaryState {
-        val ctx = appContext ?: return LogSummaryState()
+    /**
+     * 获取最新置顶（倒序）的运行日志与崩溃摘要快照（最多 200 条）。
+     */
+    fun getLogDisplaySnapshot(): LogDisplaySnapshot {
+        val ctx = appContext ?: return LogDisplaySnapshot()
         return synchronized(lock) {
             val crashFile = getCrashFile(ctx)
-            val runtimeFile = getRuntimeFile(ctx)
+            val entries = loadCappedRuntimeEntriesLocked(ctx)
 
-            val runtimeLines = if (runtimeFile.exists()) {
-                runCatching { runtimeFile.readLines(Charsets.UTF_8).count { it.isNotBlank() } }.getOrDefault(0)
-            } else {
-                0
-            }
-
+            var crashTime: String? = null
+            var crashPreview: String? = null
             if (crashFile.exists() && crashFile.length() > 0L) {
                 val lines = runCatching { crashFile.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
-                val timeLine = lines.firstOrNull { it.startsWith("Time:") }
+                crashTime = lines.firstOrNull { it.startsWith("Time:") }
                     ?.removePrefix("Time:")
                     ?.trim()
                     ?.ifBlank { null }
                     ?: formatTimestamp(crashFile.lastModified())
-                val preview = lines.filter { it.isNotBlank() }.take(6)
-                LogSummaryState(
-                    runtimeLineCount = runtimeLines,
-                    lastCrashTimeText = timeLine,
-                    crashPreviewLines = preview,
-                    hasCrashReport = true,
-                )
-            } else {
-                LogSummaryState(
-                    runtimeLineCount = runtimeLines,
-                    lastCrashTimeText = null,
-                    crashPreviewLines = emptyList(),
-                    hasCrashReport = false,
-                )
+                val previewLines = lines.filter { it.isNotBlank() }.take(6)
+                if (previewLines.isNotEmpty()) {
+                    crashPreview = previewLines.joinToString("\n")
+                }
             }
+
+            LogDisplaySnapshot(
+                totalCount = entries.size,
+                maxCount = MAX_RUNTIME_LOG_ENTRIES,
+                lastCrashTime = crashTime,
+                lastCrashPreview = crashPreview,
+                entriesNewestFirst = entries.asReversed(),
+            )
         }
     }
 
     /**
      * 构造适合写入系统剪贴板的日志文本：
      * - 优先拼接完整「最近一次崩溃报告（last_crash.txt）」；
-     * - 随后附上最新 120 行运行日志；
+     * - 随后附上最新运行日志（倒序，最新在前，最多 200 条）；
      * - 总字符数严格控制在 25,000 字符以内，防止触发 TransactionTooLargeException。
      */
     fun buildClipboardLogText(): String {
         val ctx = appContext ?: return "日志未初始化"
         return synchronized(lock) {
             val crashFile = getCrashFile(ctx)
-            val runtimeFile = getRuntimeFile(ctx)
+            val entries = loadCappedRuntimeEntriesLocked(ctx)
 
             val sb = StringBuilder()
             sb.appendLine("=== TT66YY 诊断日志 (${formatTimestamp(System.currentTimeMillis())}) ===")
@@ -134,18 +136,11 @@ object AppLogger {
                 sb.appendLine()
             }
 
-            sb.appendLine("----- 最新运行日志 (最近 $MAX_CLIPBOARD_RUNTIME_LINES 行) -----")
-            if (runtimeFile.exists() && runtimeFile.length() > 0L) {
-                val recentLines = runCatching {
-                    runtimeFile.readLines(Charsets.UTF_8).takeLast(MAX_CLIPBOARD_RUNTIME_LINES)
-                }.getOrDefault(emptyList())
-                if (recentLines.isEmpty()) {
-                    sb.appendLine("暂无运行日志")
-                } else {
-                    recentLines.forEach { sb.appendLine(it) }
-                }
-            } else {
+            sb.appendLine("----- 最新运行日志 (${entries.size}/$MAX_RUNTIME_LOG_ENTRIES 条，最新在前) -----")
+            if (entries.isEmpty()) {
                 sb.appendLine("暂无运行日志")
+            } else {
+                entries.asReversed().forEach { sb.appendLine(it) }
             }
 
             val full = sb.toString()
@@ -158,7 +153,7 @@ object AppLogger {
     }
 
     /**
-     * 将完整崩溃报告 + 全部运行日志导出为 `TT66YY_log_yyyyMMdd_HHmmss.txt`
+     * 将完整崩溃报告 + 全部运行日志（最新 200 条）导出为 `TT66YY_log_yyyyMMdd_HHmmss.txt`
      * 至 `Download/TT66YY/logs/` 目录。
      */
     suspend fun exportLogToDownloads(context: Context): Result<String> = withContext(Dispatchers.IO) {
@@ -166,7 +161,7 @@ object AppLogger {
             val ctx = context.applicationContext
             val fullText = synchronized(lock) {
                 val crashFile = getCrashFile(ctx)
-                val runtimeFile = getRuntimeFile(ctx)
+                val entries = loadCappedRuntimeEntriesLocked(ctx)
                 buildString {
                     appendLine("=== TT66YY 完整崩溃与运行日志导出 ===")
                     appendLine("Export Time: ${formatTimestamp(System.currentTimeMillis())}")
@@ -181,11 +176,11 @@ object AppLogger {
                         appendLine("(暂无崩溃记录)")
                     }
                     appendLine()
-                    appendLine("========== RUNTIME LOG ==========")
-                    if (runtimeFile.exists() && runtimeFile.length() > 0L) {
-                        appendLine(runCatching { runtimeFile.readText(Charsets.UTF_8) }.getOrDefault("").trim())
-                    } else {
+                    appendLine("========== RUNTIME LOG (${entries.size}/$MAX_RUNTIME_LOG_ENTRIES，最新在前) ==========")
+                    if (entries.isEmpty()) {
                         appendLine("(暂无运行日志)")
+                    } else {
+                        entries.asReversed().forEach { appendLine(it) }
                     }
                 }
             }
@@ -238,6 +233,7 @@ object AppLogger {
             runCatching { getCrashFile(ctx).delete() }
             runCatching { getRuntimeFile(ctx).delete() }
         }
+        _logRevision.value = _logRevision.value + 1L
     }
 
     private fun writeCrashReportSync(context: Context, thread: Thread, throwable: Throwable) {
@@ -265,38 +261,38 @@ object AppLogger {
             runCatching {
                 val file = getRuntimeFile(ctx)
                 file.parentFile?.mkdirs()
-                val time = formatTimestamp(System.currentTimeMillis())
+                val time = formatShortTimestamp(System.currentTimeMillis())
                 val singleLineMsg = message.replace('\r', ' ').replace('\n', ' ').trim()
-                val entry = buildString {
-                    append("$time [$level/$tag] $singleLineMsg\n")
-                    if (throwable != null) {
-                        val stack = throwable.stackTraceToString()
-                            .lines()
-                            .take(10)
-                            .joinToString("\n") { "    $it" }
-                        append(stack).append('\n')
-                    }
+                val errSuffix = if (throwable != null) {
+                    val cause = "${throwable.javaClass.simpleName}: ${throwable.message.orEmpty().replace('\n', ' ').trim()}"
+                    " | $cause"
+                } else {
+                    ""
                 }
-                file.appendText(entry, Charsets.UTF_8)
+                val newLine = "$time [$level/$tag] $singleLineMsg$errSuffix"
 
-                // 超出 200 KB 时截断保留最新约 140 KB，防止日志文件无限增长
-                if (file.length() > MAX_RUNTIME_LOG_BYTES) {
-                    val allBytes = file.readBytes()
-                    if (allBytes.size > TRIM_TARGET_BYTES) {
-                        var startIdx = allBytes.size - TRIM_TARGET_BYTES
-                        while (startIdx < allBytes.size && allBytes[startIdx] != '\n'.code.toByte()) {
-                            startIdx++
-                        }
-                        val trimmed = if (startIdx + 1 < allBytes.size) {
-                            allBytes.copyOfRange(startIdx + 1, allBytes.size)
-                        } else {
-                            allBytes.copyOfRange(allBytes.size - TRIM_TARGET_BYTES, allBytes.size)
-                        }
-                        file.writeBytes(trimmed)
-                    }
+                val existing = if (file.exists()) {
+                    runCatching { file.readLines(Charsets.UTF_8).filter { it.isNotBlank() } }
+                        .getOrDefault(emptyList())
+                } else {
+                    emptyList()
                 }
+                val updated = (existing + newLine).takeLast(MAX_RUNTIME_LOG_ENTRIES)
+                file.writeText(updated.joinToString("\n") + "\n", Charsets.UTF_8)
             }
         }
+        _logRevision.value = _logRevision.value + 1L
+    }
+
+    private fun loadCappedRuntimeEntriesLocked(context: Context): List<String> {
+        val file = getRuntimeFile(context)
+        if (!file.exists()) return emptyList()
+        val raw = runCatching { file.readLines(Charsets.UTF_8).filter { it.isNotBlank() } }
+            .getOrDefault(emptyList())
+        if (raw.size <= MAX_RUNTIME_LOG_ENTRIES) return raw
+        val capped = raw.takeLast(MAX_RUNTIME_LOG_ENTRIES)
+        runCatching { file.writeText(capped.joinToString("\n") + "\n", Charsets.UTF_8) }
+        return capped
     }
 
     private fun getLogsDir(context: Context): File = File(context.filesDir, LOGS_DIR_NAME)
@@ -307,4 +303,7 @@ object AppLogger {
 
     private fun formatTimestamp(ms: Long): String =
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ms))
+
+    private fun formatShortTimestamp(ms: Long): String =
+        SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(ms))
 }

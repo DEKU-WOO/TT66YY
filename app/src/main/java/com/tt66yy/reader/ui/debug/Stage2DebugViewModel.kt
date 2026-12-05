@@ -8,7 +8,7 @@ import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheDashboardStats
 import com.tt66yy.reader.data.local.CachePolicyConfig
-import com.tt66yy.reader.data.local.LogSummaryState
+import com.tt66yy.reader.data.local.LogDisplaySnapshot
 import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardType
@@ -65,7 +65,7 @@ data class SettingsSheetUiState(
     val isCleaningCache: Boolean = false,
     val cacheFeedback: String? = null,
     // 第四段：运行与崩溃日志
-    val logSummary: LogSummaryState = LogSummaryState(),
+    val logSnapshot: LogDisplaySnapshot = LogDisplaySnapshot(),
     val isExportingLogs: Boolean = false,
     val logFeedback: String? = null,
 )
@@ -174,6 +174,14 @@ class Stage2DebugViewModel(
             repository.cachePolicyFlow.collect { policy ->
                 _uiState.update { state ->
                     state.copy(settingsSheet = state.settingsSheet.copy(cachePolicy = policy))
+                }
+            }
+        }
+        viewModelScope.launch {
+            AppLogger.logRevision.collect {
+                val snapshot = withContext(Dispatchers.IO) { AppLogger.getLogDisplaySnapshot() }
+                _uiState.update { state ->
+                    state.copy(settingsSheet = state.settingsSheet.copy(logSnapshot = snapshot))
                 }
             }
         }
@@ -902,9 +910,9 @@ class Stage2DebugViewModel(
 
     fun refreshLogSummary() {
         viewModelScope.launch {
-            val summary = withContext(Dispatchers.IO) { AppLogger.readSummary() }
+            val snapshot = withContext(Dispatchers.IO) { AppLogger.getLogDisplaySnapshot() }
             _uiState.update {
-                it.copy(settingsSheet = it.settingsSheet.copy(logSummary = summary))
+                it.copy(settingsSheet = it.settingsSheet.copy(logSnapshot = snapshot))
             }
         }
     }
@@ -937,11 +945,11 @@ class Stage2DebugViewModel(
     fun clearAllLogs() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { AppLogger.clearLogs() }
-            val summary = withContext(Dispatchers.IO) { AppLogger.readSummary() }
+            val snapshot = withContext(Dispatchers.IO) { AppLogger.getLogDisplaySnapshot() }
             _uiState.update {
                 it.copy(
                     settingsSheet = it.settingsSheet.copy(
-                        logSummary = summary,
+                        logSnapshot = snapshot,
                         logFeedback = "已清空全部崩溃与运行日志",
                     ),
                 )
