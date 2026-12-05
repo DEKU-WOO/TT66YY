@@ -147,6 +147,7 @@ fun SettingsBottomSheet(
     var rawCookieInput by remember { mutableStateOf("") }
     var customUaInput by remember { mutableStateOf(state.customUserAgent) }
     var questionMenuExpanded by remember { mutableStateOf(false) }
+    var showClearAllCacheConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.customUserAgent) {
         if (customUaInput.isBlank() && state.customUserAgent.isNotBlank()) {
@@ -650,7 +651,7 @@ fun SettingsBottomSheet(
                     Text("仅清过期旧缓存", style = MaterialTheme.typography.labelMedium)
                 }
                 Button(
-                    onClick = onClearAllCache,
+                    onClick = { showClearAllCacheConfirm = true },
                     enabled = !state.isCleaningCache,
                     modifier = Modifier.weight(1f),
                 ) {
@@ -824,6 +825,20 @@ fun SettingsBottomSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    if (showClearAllCacheConfirm) {
+        DreamyConfirmDialog(
+            title = "清空全部缓存",
+            message = "确定要清空全部本地帖子索引与磁盘图片缓存吗？（浏览历史与阅读进度不会被删除）",
+            confirmText = "确认清空",
+            isDestructive = true,
+            onConfirm = {
+                showClearAllCacheConfirm = false
+                onClearAllCache()
+            },
+            onDismiss = { showClearAllCacheConfirm = false },
+        )
     }
 }
 

@@ -23,9 +23,6 @@ import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -299,29 +296,16 @@ fun HistoryBottomSheet(
     }
 
     if (showClearConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearConfirmDialog = false },
-            title = { Text("清空浏览历史") },
-            text = { Text("确定要清空全部浏览历史及已保存的纯文阅读进度吗？此操作不可撤销。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showClearConfirmDialog = false
-                        onClearAll()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text("确认清空")
-                }
+        DreamyConfirmDialog(
+            title = "清空浏览历史",
+            message = "确定要清空全部浏览历史及已保存的纯文阅读进度吗？此操作不可撤销。",
+            confirmText = "确认清空",
+            isDestructive = true,
+            onConfirm = {
+                showClearConfirmDialog = false
+                onClearAll()
             },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirmDialog = false }) {
-                    Text("取消")
-                }
-            },
+            onDismiss = { showClearConfirmDialog = false },
         )
     }
 }

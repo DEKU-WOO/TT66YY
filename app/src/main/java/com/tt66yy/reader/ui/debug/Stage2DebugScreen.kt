@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.SystemClock
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
@@ -59,11 +58,13 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VerticalAlignTop
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -73,8 +74,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -151,7 +150,7 @@ fun Stage2DebugScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val toastState = rememberDreamyToastState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -172,17 +171,13 @@ fun Stage2DebugScreen(
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar("已复制 $label")
-        }
+        toastState.show("已复制 $label", DreamyToastIcon.SUCCESS)
     }
 
     LaunchedEffect(uiState.statusBanner) {
         val msg = uiState.statusBanner
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(msg)
+            toastState.show(msg)
             viewModel.clearStatusBanner()
         }
     }
@@ -197,7 +192,6 @@ fun Stage2DebugScreen(
             savedReadingProgress = uiState.activeTextReadingProgress,
             detail = uiState.threadDetail,
             btDownloadStages = uiState.btDownloadStages,
-            snackbarHostState = snackbarHostState,
             onBack = viewModel::closeThreadDetail,
             onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!, forceReload = true) },
             onLoadNextAuthorChunk = viewModel::loadNextAuthorChunk,
@@ -233,6 +227,7 @@ fun Stage2DebugScreen(
                 },
             )
         }
+        DreamyToastHost(state = toastState, bottomOffset = 20.dp)
         return
     }
 
@@ -265,7 +260,7 @@ fun Stage2DebugScreen(
             (context as? Activity)?.finish()
         } else {
             lastBackPressAtMs = now
-            Toast.makeText(context, "再按一次返回退出应用", Toast.LENGTH_SHORT).show()
+            toastState.show("再按一次返回退出应用", DreamyToastIcon.INFO)
         }
     }
 
@@ -325,12 +320,6 @@ fun Stage2DebugScreen(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.navigationBarsPadding(),
-            )
-        },
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -521,6 +510,8 @@ fun Stage2DebugScreen(
             },
         )
     }
+
+    DreamyToastHost(state = toastState, bottomOffset = 60.dp)
 }
 
 @Composable
@@ -1375,7 +1366,6 @@ private fun ThreadDetailDebugView(
     savedReadingProgress: HistoryEntity?,
     detail: ThreadDetail?,
     btDownloadStages: Map<String, BtDownloadStage>,
-    snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onReload: () -> Unit,
     onLoadNextAuthorChunk: () -> Unit,
@@ -1524,12 +1514,6 @@ private fun ThreadDetailDebugView(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.navigationBarsPadding(),
-            )
-        },
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -2128,38 +2112,67 @@ private fun CollapsibleDiagnosticsCard(diagnostics: NetworkDiagnostics) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddCustomDomainDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
     var input by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("手动添加备用域名") },
-        text = {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                placeholder = { Text("例如 https://...") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(input) },
-                enabled = input.isNotBlank(),
+    BasicAlertDialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
             ) {
-                Text("保存并切换")
+                Text(
+                    text = "手动添加备用域名",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("例如 https://...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    ) {
+                        Text("取消", style = MaterialTheme.typography.labelLarge)
+                    }
+                    Button(
+                        onClick = { onConfirm(input) },
+                        enabled = input.isNotBlank(),
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                    ) {
+                        Text("保存并切换", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
-    )
+        }
+    }
 }
 
 private const val READER_HEADER_ITEM_COUNT = 2
