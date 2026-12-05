@@ -1591,6 +1591,8 @@ private fun ThreadDetailDebugView(
                 val firstChunkTextStyle = remember(baseBodyStyle) {
                     baseBodyStyle.copy(
                         fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.sp,
                         lineHeight = 23.sp,
                         textIndent = TextIndent(firstLine = 32.sp),
                         lineBreak = LineBreak.Simple,
@@ -1599,6 +1601,8 @@ private fun ThreadDetailDebugView(
                 val continuationChunkTextStyle = remember(baseBodyStyle) {
                     baseBodyStyle.copy(
                         fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.sp,
                         lineHeight = 23.sp,
                         textIndent = TextIndent.None,
                         lineBreak = LineBreak.Simple,
