@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build Release APK
 
 on:
   push:
@@ -44,14 +44,14 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Debug APK
+      - name: Build Release APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk "app/build/outputs/apk/debug/TT66YY-debug-r${{ github.run_number }}.apk"
+          ./gradlew assembleRelease --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/TT66YY-release-r${{ github.run_number }}.apk"
 
-      - name: Upload Debug APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: TT66YY-debug-apk
-          path: app/build/outputs/apk/debug/TT66YY-debug-r${{ github.run_number }}.apk
+          name: TT66YY-release-apk
+          path: app/build/outputs/apk/release/TT66YY-release-r${{ github.run_number }}.apk
