@@ -80,6 +80,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -99,6 +100,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
@@ -1214,19 +1216,22 @@ private fun ThreadDetailDebugView(
     onCopy: (String, String) -> Unit,
 ) {
     val detailListState = rememberLazyListState()
+    val latestHasMore by rememberUpdatedState(detail?.hasMoreTextToReveal == true)
+    val latestLoadingMore by rememberUpdatedState(isLoadingMoreAuthorPages)
+    val latestOnLoadNext by rememberUpdatedState(onLoadNextAuthorChunk)
 
-    // 纯文阅读器：监听滚动接近末尾，自动无缝追加下一批 >= 20,000 字完整楼层
-    LaunchedEffect(detailListState, detail?.tid, detail?.paragraphs?.size, detail?.hasMoreTextToReveal, isLoadingMoreAuthorPages) {
+    // 纯文阅读器：隔离滚动状态读取，仅在接近末尾时触发一次加载，滑动期间零额外重组
+    LaunchedEffect(detailListState, detail?.tid, detail?.detailMode) {
         if (detail?.detailMode != DetailMode.TEXT_READER) return@LaunchedEffect
         snapshotFlow {
             val total = detailListState.layoutInfo.totalItemsCount
             val lastVisible = detailListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            lastVisible to total
+            total > 0 && lastVisible >= total - 4
         }
             .distinctUntilChanged()
-            .collect { (lastVisible, total) ->
-                if (total > 0 && lastVisible >= total - 4 && detail.hasMoreTextToReveal && !isLoadingMoreAuthorPages) {
-                    onLoadNextAuthorChunk()
+            .collect { nearEnd ->
+                if (nearEnd && latestHasMore && !latestLoadingMore) {
+                    latestOnLoadNext()
                 }
             }
     }
@@ -1290,22 +1295,48 @@ private fun ThreadDetailDebugView(
                     CircularProgressIndicator()
                 }
             } else if (detail != null) {
+                val isTextReader = detail.detailMode == DetailMode.TEXT_READER
+                val readerChunks = remember(detail.paragraphs, isTextReader) {
+                    if (isTextReader) buildReaderChunks(detail.paragraphs) else emptyList()
+                }
+                val baseBodyStyle = MaterialTheme.typography.bodyLarge
+                val firstChunkTextStyle = remember(baseBodyStyle) {
+                    baseBodyStyle.copy(
+                        fontSize = 16.sp,
+                        lineHeight = 23.sp,
+                        textIndent = TextIndent(firstLine = 32.sp),
+                        lineBreak = LineBreak.Simple,
+                    )
+                }
+                val continuationChunkTextStyle = remember(baseBodyStyle) {
+                    baseBodyStyle.copy(
+                        fontSize = 16.sp,
+                        lineHeight = 23.sp,
+                        textIndent = TextIndent.None,
+                        lineBreak = LineBreak.Simple,
+                    )
+                }
+
                 LazyColumn(
                     state = detailListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .navigationBarsPadding(),
                     contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(
-                        if (detail.detailMode == DetailMode.TEXT_READER) 6.dp else 10.dp,
-                    ),
+                    verticalArrangement = if (isTextReader) {
+                        Arrangement.Top
+                    } else {
+                        Arrangement.spacedBy(10.dp)
+                    },
                 ) {
                     // 通用元信息卡片（保留全量调试头；楼主名字扩大热区支持点击查发帖）
-                    item {
-                        DetailMetaCard(
-                            detail = detail,
-                            onAuthorClick = onAuthorClick,
-                        )
+                    item(key = "detail_meta_card", contentType = "meta_card") {
+                        Box(modifier = Modifier.padding(bottom = if (isTextReader) 6.dp else 0.dp)) {
+                            DetailMetaCard(
+                                detail = detail,
+                                onAuthorClick = onAuthorClick,
+                            )
+                        }
                     }
 
                     // BT 下载区卡片（模态三）
@@ -1344,33 +1375,37 @@ private fun ThreadDetailDebugView(
                         }
                     }
 
-                    // 文学/技术只看楼主正文（模态二：16.sp / 23.sp + 首行缩进两字符 32.sp + 6.dp 段间距）
-                    if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
-                        item {
+                    // 文学/技术只看楼主正文（模态二：超长单段安全切片 + LineBreak.Simple + 稳定 key/contentType 槽位复用）
+                    if (isTextReader && readerChunks.isNotEmpty()) {
+                        item(key = "reader_section_title", contentType = "section_title") {
                             Text(
                                 text = "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(bottom = 6.dp),
                             )
                         }
-                        itemsIndexed(detail.paragraphs) { _, paragraph ->
-                            val cleanParagraph = paragraph.trimStart {
-                                it.isWhitespace() || it == '\u3000' || it == '\u00A0'
-                            }
-                            if (cleanParagraph.isNotEmpty()) {
-                                Text(
-                                    text = cleanParagraph,
-                                    style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontSize = 16.sp,
-                                        lineHeight = 23.sp,
-                                        textIndent = TextIndent(firstLine = 32.sp),
+                        items(
+                            items = readerChunks,
+                            key = { it.id },
+                            contentType = { "reader_paragraph" },
+                        ) { chunk ->
+                            Text(
+                                text = chunk.text,
+                                style = if (chunk.isFirstChunkOfParagraph) {
+                                    firstChunkTextStyle
+                                } else {
+                                    continuationChunkTextStyle
+                                },
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = 4.dp,
+                                        end = 4.dp,
+                                        bottom = if (chunk.isLastChunkOfParagraph) 6.dp else 0.dp,
                                     ),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp),
-                                )
-                            }
+                            )
                         }
                         item {
                             if (isLoadingMoreAuthorPages) {
@@ -1786,4 +1821,78 @@ private fun AddCustomDomainDialog(
             }
         },
     )
+}
+
+private data class ReaderParagraphChunk(
+    val id: String,
+    val text: String,
+    val isFirstChunkOfParagraph: Boolean,
+    val isLastChunkOfParagraph: Boolean,
+)
+
+private val SENTENCE_END_CHARS = setOf('。', '！', '？', '；', '”', '!', '?', ';')
+private const val MAX_PARAGRAPH_CHUNK_LEN = 450
+private const val MIN_PARAGRAPH_SPLIT_LEN = 320
+
+/**
+ * 超长单段安全切片：
+ * - 统一剥离段首半角/全角/不换行空格与制表符；
+ * - 超过 450 字符的自然段按中文句末标点（`。！？；”`）就近拆分为 350~450 字符的连续子块；
+ * - 仅首块带首行缩进（32.sp），后续子块无缩进且 0.dp 间距，消除单帧测量数千字文本导致的 120Hz 掉帧。
+ */
+private fun buildReaderChunks(paragraphs: List<String>): List<ReaderParagraphChunk> {
+    if (paragraphs.isEmpty()) return emptyList()
+    val result = ArrayList<ReaderParagraphChunk>(paragraphs.size + 16)
+    paragraphs.forEachIndexed { pIdx, rawParagraph ->
+        val clean = rawParagraph.trimStart {
+            it.isWhitespace() || it == '\u3000' || it == '\u00A0'
+        }
+        if (clean.isEmpty()) return@forEachIndexed
+
+        if (clean.length <= MAX_PARAGRAPH_CHUNK_LEN) {
+            result.add(
+                ReaderParagraphChunk(
+                    id = "p_${pIdx}_0",
+                    text = clean,
+                    isFirstChunkOfParagraph = true,
+                    isLastChunkOfParagraph = true,
+                ),
+            )
+            return@forEachIndexed
+        }
+
+        var start = 0
+        var subIdx = 0
+        val totalLen = clean.length
+        while (start < totalLen) {
+            val remaining = totalLen - start
+            val end = if (remaining <= MAX_PARAGRAPH_CHUNK_LEN) {
+                totalLen
+            } else {
+                val maxEnd = (start + MAX_PARAGRAPH_CHUNK_LEN).coerceAtMost(totalLen)
+                val minEnd = (start + MIN_PARAGRAPH_SPLIT_LEN).coerceAtMost(maxEnd)
+                var splitPos = -1
+                for (i in (maxEnd - 1) downTo minEnd) {
+                    if (clean[i] in SENTENCE_END_CHARS) {
+                        splitPos = i + 1
+                        break
+                    }
+                }
+                if (splitPos > start) splitPos else maxEnd
+            }
+
+            val piece = clean.substring(start, end)
+            result.add(
+                ReaderParagraphChunk(
+                    id = "p_${pIdx}_$subIdx",
+                    text = piece,
+                    isFirstChunkOfParagraph = subIdx == 0,
+                    isLastChunkOfParagraph = end >= totalLen,
+                ),
+            )
+            start = end
+            subIdx++
+        }
+    }
+    return result
 }
