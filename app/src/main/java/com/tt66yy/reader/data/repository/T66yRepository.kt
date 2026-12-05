@@ -1,5 +1,6 @@
 package com.tt66yy.reader.data.repository
 
+import android.os.SystemClock
 import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheCleanSummary
 import com.tt66yy.reader.data.local.CacheDashboardStats
@@ -57,10 +58,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -99,6 +102,8 @@ class T66yRepository(
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mirrorRefreshMutex = Mutex()
+    private val searchThrottleMutex = Mutex()
+    private val lastSearchRequestAtMs = AtomicLong(0L)
     private val lastFailoverRefreshAttemptMs = AtomicLong(0L)
     private val boardPageCache = ConcurrentHashMap<String, CachedBoardPage>()
 
@@ -283,24 +288,50 @@ class T66yRepository(
         keyword: String,
         page: Int = 1,
         sid: String? = null,
-    ): SearchResult = searchParser.searchInBoard(
-        fid = fid,
-        keyword = keyword,
-        page = page,
-        sid = sid,
-    )
+    ): SearchResult = withSearchThrottle {
+        searchParser.searchInBoard(
+            fid = fid,
+            keyword = keyword,
+            page = page,
+            sid = sid,
+        )
+    }
 
     suspend fun searchByAuthor(
         author: String,
         page: Int = 1,
         sid: String? = null,
         nextPageUrl: String? = null,
-    ): AuthorSearchResult = searchParser.searchByAuthor(
-        author = author,
-        page = page,
-        sid = sid,
-        nextPageUrl = nextPageUrl,
-    )
+    ): AuthorSearchResult = withSearchThrottle {
+        searchParser.searchByAuthor(
+            author = author,
+            page = page,
+            sid = sid,
+            nextPageUrl = nextPageUrl,
+        )
+    }
+
+    /**
+     * 全局 search.php 节流保护：任何入口（版内搜索、楼主发帖、翻页）发往 search.php 前，
+     * 若距离上次 search.php 请求不足 2100ms，自动 delay 补足冷却时间，杜绝 Reflesh too fast。
+     */
+    private suspend fun <T> withSearchThrottle(block: suspend () -> T): T =
+        searchThrottleMutex.withLock {
+            val prevAt = lastSearchRequestAtMs.get()
+            if (prevAt > 0L) {
+                val elapsed = SystemClock.elapsedRealtime() - prevAt
+                val remain = SEARCH_MIN_INTERVAL_MS - elapsed
+                if (remain > 0L) {
+                    delay(remain)
+                }
+            }
+            lastSearchRequestAtMs.set(SystemClock.elapsedRealtime())
+            try {
+                block()
+            } finally {
+                lastSearchRequestAtMs.set(SystemClock.elapsedRealtime())
+            }
+        }
 
     // ==================== 单图保存与 BT 一键取种 ====================
 
@@ -549,6 +580,7 @@ class T66yRepository(
     companion object {
         private const val BOARD_CACHE_TTL_MS = 5L * 60L * 1000L
         private const val FAILOVER_REFRESH_DEBOUNCE_MS = 5L * 60L * 1000L
+        private const val SEARCH_MIN_INTERVAL_MS = 2100L
         private const val MAX_READER_TEXT_CACHE_ROWS = 30
         private val stringListSerializer = ListSerializer(String.serializer())
 

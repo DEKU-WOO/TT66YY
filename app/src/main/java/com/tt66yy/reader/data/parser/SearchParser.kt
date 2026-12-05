@@ -7,6 +7,7 @@ import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.SearchResult
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.T66yHttpClient
+import kotlinx.coroutines.delay
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -27,12 +28,32 @@ class SearchParser(
     private val fidParamRegex = Regex("""thread0806\.php\?[^"'\s>]*\bfid=(\d+)""", RegexOption.IGNORE_CASE)
     private val htmDataFidRegex = Regex("""htm_data/\d+/(\d+)/\d+\.html""", RegexOption.IGNORE_CASE)
     private val pageParamRegex = Regex("""[?&]page=(\d+)""", RegexOption.IGNORE_CASE)
+    private val metaRefreshUrlRegex = Regex("""url\s*=\s*['"]?([^'";\s>]+)['"]?""", RegexOption.IGNORE_CASE)
 
     suspend fun searchInBoard(
         fid: Int,
         keyword: String,
         page: Int = 1,
         sid: String? = null,
+    ): SearchResult {
+        val firstAttempt = executeSearchInBoardOnce(fid = fid, keyword = keyword, page = page, sid = sid)
+        if (firstAttempt.threads.isEmpty() && isRefreshTooFastNotice(firstAttempt.siteNotice)) {
+            delay(SEARCH_COOLDOWN_RETRY_MS)
+            val retryAttempt = executeSearchInBoardOnce(fid = fid, keyword = keyword, page = page, sid = sid)
+            return if (retryAttempt.threads.isEmpty() && isRefreshTooFastNotice(retryAttempt.siteNotice)) {
+                retryAttempt.copy(siteNotice = FRIENDLY_TOO_FAST_NOTICE)
+            } else {
+                retryAttempt
+            }
+        }
+        return firstAttempt
+    }
+
+    private suspend fun executeSearchInBoardOnce(
+        fid: Int,
+        keyword: String,
+        page: Int,
+        sid: String?,
     ): SearchResult {
         val board = BoardType.fromFid(fid)
         val trimmedKeyword = keyword.trim()
@@ -63,7 +84,7 @@ class SearchParser(
             )
             httpClient.getHtml(pageUrl, referer = boardReferer)
         } else {
-            // 草榴当前全站采用 UTF-8 编码，补全标准 PHPWind 搜索提交字段
+            // 草榴当前全站采用 UTF-8 编码，单次 POST search.php（step=2）直出结果
             val formFields = linkedMapOf(
                 "step" to "2",
                 "keyword" to trimmedKeyword,
@@ -86,6 +107,8 @@ class SearchParser(
             if (postResult.isSuccessful && postResult.html.isNotBlank()) {
                 postResult
             } else {
+                // 回退 GET 前强制等待 2200ms，严禁 2 秒内连续命中 search.php
+                delay(SEARCH_COOLDOWN_RETRY_MS)
                 val encodedKw = URLEncoder.encode(trimmedKeyword, StandardCharsets.UTF_8.name())
                 val getUrl = httpClient.buildUrl(
                     "search.php?step=2&keyword=$encodedKw&method=OR&sch_area=0&f_fid=$fid&fid=$fid&sch_time=all&orderway=postdate&asc=desc&page=$safePage",
@@ -132,15 +155,45 @@ class SearchParser(
 
     /**
      * 按会员名全站搜索（「搜索會員 -> 按用戶名搜索」）：
-     * - 第 1 页动态请求 `search.php` 解析按用户名搜索表单（提取 action 与隐藏字段），填入 `pwuser` 发送 POST；
-     * - 第 2 页及以上通过提取的 `nextPageUrl` 或 `sid` 无缝翻页；
-     * - 自动解析每条帖子真实所属版块 `fid`（从 `thread0806.php?fid=` 或 `htm_data/.../fid/...` 提取）。
+     * - 第 1 页直接对齐已验证的单次 POST `search.php`（`step=2` + `pwuser`）直出帖子列表，
+     *   彻底消除前置 `GET search.php` 探针导致的 2 秒内连发；
+     * - 若站点返回中间跳转页（meta refresh / sid 跳转），强制等待 2200ms 后再发第二步请求；
+     * - 若因网络波动偶发收到「刷新不要快於 2 秒」，自动等待 2200ms 后静默重试 1 次。
      */
     suspend fun searchByAuthor(
         author: String,
         page: Int = 1,
         sid: String? = null,
         nextPageUrl: String? = null,
+    ): AuthorSearchResult {
+        val firstAttempt = executeSearchByAuthorOnce(
+            author = author,
+            page = page,
+            sid = sid,
+            nextPageUrl = nextPageUrl,
+        )
+        if (firstAttempt.threads.isEmpty() && isRefreshTooFastNotice(firstAttempt.siteNotice)) {
+            delay(SEARCH_COOLDOWN_RETRY_MS)
+            val retryAttempt = executeSearchByAuthorOnce(
+                author = author,
+                page = page,
+                sid = sid,
+                nextPageUrl = nextPageUrl,
+            )
+            return if (retryAttempt.threads.isEmpty() && isRefreshTooFastNotice(retryAttempt.siteNotice)) {
+                retryAttempt.copy(siteNotice = FRIENDLY_TOO_FAST_NOTICE)
+            } else {
+                retryAttempt
+            }
+        }
+        return firstAttempt
+    }
+
+    private suspend fun executeSearchByAuthorOnce(
+        author: String,
+        page: Int,
+        sid: String?,
+        nextPageUrl: String?,
     ): AuthorSearchResult {
         val cleanAuthor = HtmlParseUtils.cleanAuthorName(author).trim()
         val safePage = page.coerceAtLeast(1)
@@ -162,7 +215,7 @@ class SearchParser(
         val searchUrl = httpClient.buildUrl("search.php", baseUrl)
         val indexReferer = httpClient.buildUrl("index.php", baseUrl)
 
-        val fetch = if (safePage > 1 && (!nextPageUrl.isNullOrBlank() || !sid.isNullOrBlank())) {
+        var fetch = if (safePage > 1 && (!nextPageUrl.isNullOrBlank() || !sid.isNullOrBlank())) {
             val targetUrl = if (!nextPageUrl.isNullOrBlank()) {
                 httpClient.buildUrl(nextPageUrl, baseUrl)
             } else {
@@ -173,41 +226,25 @@ class SearchParser(
             }
             httpClient.getHtml(targetUrl, referer = searchUrl)
         } else {
-            // 第 1 页：先请求 search.php 定位「按用戶名搜索」表单并动态提取 action 与隐藏 input
-            var targetActionUrl = searchUrl
-            val formFields = linkedMapOf<String, String>()
-            val probeFetch = httpClient.getHtml(searchUrl, referer = indexReferer)
-            if (probeFetch.isSuccessful && probeFetch.html.isNotBlank()) {
-                val probeDoc = Jsoup.parse(probeFetch.html)
-                val authorForm = locateAuthorSearchForm(probeDoc)
-                if (authorForm != null) {
-                    val actionAttr = authorForm.attr("action").trim()
-                    if (actionAttr.isNotBlank()) {
-                        targetActionUrl = HtmlParseUtils.resolveUrl(actionAttr, baseUrl) ?: searchUrl
-                    }
-                    authorForm.select("input[type=hidden][name]").forEach { hidden ->
-                        val name = hidden.attr("name").trim()
-                        if (name.isNotBlank()) {
-                            formFields[name] = hidden.attr("value")
-                        }
-                    }
-                }
-            }
-
-            // 补齐标准按会员名搜索参数
-            formFields.putIfAbsent("step", "2")
-            formFields["pwuser"] = cleanAuthor
-            formFields.putIfAbsent("sch_area", "0")
-            formFields.putIfAbsent("sch_time", "all")
-            formFields.putIfAbsent("orderway", "postdate")
-            formFields.putIfAbsent("asc", "desc")
-            formFields.putIfAbsent("submit", "提 交")
-
+            // 直接单次 POST search.php（step=2 + pwuser）直出楼主发帖列表，不发前置 GET 探针
+            val formFields = linkedMapOf(
+                "step" to "2",
+                "keyword" to "",
+                "pwuser" to cleanAuthor,
+                "method" to "OR",
+                "sch_area" to "0",
+                "s_type" to "forum",
+                "f_fid" to "all",
+                "sch_time" to "all",
+                "orderway" to "postdate",
+                "asc" to "desc",
+                "submit" to "提 交",
+            )
             httpClient.postFormHtml(
-                url = targetActionUrl,
+                url = searchUrl,
                 formFields = formFields,
                 formCharset = StandardCharsets.UTF_8,
-                referer = searchUrl,
+                referer = indexReferer,
             )
         }
 
@@ -225,10 +262,28 @@ class SearchParser(
             )
         }
 
-        val parseStartMs = SystemClock.elapsedRealtime()
-        val doc = Jsoup.parse(fetch.html)
+        var parseStartMs = SystemClock.elapsedRealtime()
+        var doc = Jsoup.parse(fetch.html)
+        var threads = parseSearchThreads(doc, fallbackFid = null, fallbackAuthor = cleanAuthor)
+
+        // 若站点返回了中间跳转页（meta refresh 指向 search.php?sid=...），强制等待 2200ms 后再跟进
+        if (threads.isEmpty()) {
+            val redirectHref = extractMetaRefreshSearchUrl(doc)
+            if (!redirectHref.isNullOrBlank()) {
+                delay(SEARCH_COOLDOWN_RETRY_MS)
+                val targetRedirectUrl = HtmlParseUtils.resolveUrl(redirectHref, baseUrl)
+                    ?: httpClient.buildUrl(redirectHref, baseUrl)
+                val secondFetch = httpClient.getHtml(targetRedirectUrl, referer = searchUrl)
+                if (secondFetch.isSuccessful && secondFetch.html.isNotBlank()) {
+                    fetch = secondFetch
+                    parseStartMs = SystemClock.elapsedRealtime()
+                    doc = Jsoup.parse(fetch.html)
+                    threads = parseSearchThreads(doc, fallbackFid = null, fallbackAuthor = cleanAuthor)
+                }
+            }
+        }
+
         val extractedSid = extractSearchSessionId(fetch.diagnostics.finalUrl, doc) ?: sid
-        val threads = parseSearchThreads(doc, fallbackFid = null, fallbackAuthor = cleanAuthor)
         val (totalPages, hasNextPage) = HtmlParseUtils.parsePagination(doc, safePage)
         val parsedNextUrl = extractNextPageUrl(doc, safePage)
         val siteNotice = if (threads.isEmpty()) {
@@ -256,15 +311,22 @@ class SearchParser(
         )
     }
 
-    private fun locateAuthorSearchForm(doc: Document): Element? {
-        val forms = doc.select("form")
-        forms.firstOrNull { form ->
-            val text = form.text()
-            (text.contains("按用戶名搜索") || text.contains("按用户名搜索") || text.contains("搜索會員") || text.contains("搜索会员")) &&
-                form.selectFirst("input[name=pwuser]") != null
-        }?.let { return it }
+    private fun extractMetaRefreshSearchUrl(doc: Document): String? {
+        val meta = doc.selectFirst("meta[http-equiv~=(?i)refresh]") ?: return null
+        val content = meta.attr("content")
+        val target = metaRefreshUrlRegex.find(content)?.groupValues?.getOrNull(1)?.trim() ?: return null
+        return target.takeIf { it.contains("search.php", ignoreCase = true) }
+    }
 
-        return forms.firstOrNull { it.selectFirst("input[name=pwuser]") != null }
+    private fun isRefreshTooFastNotice(notice: String?): Boolean {
+        if (notice.isNullOrBlank()) return false
+        val lower = notice.lowercase()
+        return lower.contains("reflesh too fast") ||
+            lower.contains("refresh too fast") ||
+            notice.contains("刷新不要快於") ||
+            notice.contains("刷新不要快于") ||
+            notice.contains("搜索時間間隔") ||
+            notice.contains("搜索时间间隔")
     }
 
     private fun extractNextPageUrl(doc: Document, currentPage: Int): String? {
@@ -446,5 +508,10 @@ class SearchParser(
         )
         if (stripped in pureHeaders) return false
         return true
+    }
+
+    companion object {
+        private const val SEARCH_COOLDOWN_RETRY_MS = 2200L
+        private const val FRIENDLY_TOO_FAST_NOTICE = "站点限制搜索间隔为 2 秒，请稍候片刻再试"
     }
 }

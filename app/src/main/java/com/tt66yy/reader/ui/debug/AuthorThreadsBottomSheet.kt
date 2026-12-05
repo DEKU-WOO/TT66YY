@@ -139,7 +139,7 @@ fun AuthorThreadsBottomSheet(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 val statusTag = when {
-                    isSearching -> "搜索中…"
+                    isSearching -> "正在检索楼主发帖..."
                     threads.isNotEmpty() -> "已加载 ${threads.size} 篇"
                     else -> ""
                 }
@@ -166,7 +166,7 @@ fun AuthorThreadsBottomSheet(
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = "正在搜索「$author」的全部发帖…",
+                                text = "正在检索楼主发帖...",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

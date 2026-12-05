@@ -154,6 +154,7 @@ class Stage2DebugViewModel(
     private var loadMoreJob: Job? = null
     private var authorSearchJob: Job? = null
     private var authorPreviewObserveJob: Job? = null
+    private var inFlightAuthorKey: String? = null
 
     init {
         viewModelScope.launch {
@@ -650,8 +651,13 @@ class Stage2DebugViewModel(
     fun openAuthorThreadsSheet(author: String) {
         val cleanAuthor = author.trim()
         if (cleanAuthor.isBlank()) return
+        // 单飞防重锁：相同楼主正在检索时忽略重复触发，防止弹窗展开重组发双份请求
+        if (authorSearchJob?.isActive == true && inFlightAuthorKey == cleanAuthor) {
+            return
+        }
         authorSearchJob?.cancel()
         authorPreviewObserveJob?.cancel()
+        inFlightAuthorKey = cleanAuthor
 
         _uiState.update {
             it.copy(
@@ -669,19 +675,25 @@ class Stage2DebugViewModel(
         }
 
         authorSearchJob = viewModelScope.launch {
-            val result = repository.searchByAuthor(author = cleanAuthor, page = 1)
-            _uiState.update {
-                it.copy(
-                    isAuthorSearching = false,
-                    authorThreads = result.threads,
-                    authorSearchNotice = result.siteNotice,
-                    authorSearchPage = result.currentPage,
-                    authorSearchSid = result.searchSessionId,
-                    authorSearchNextUrl = result.nextPageUrl,
-                    authorSearchHasMore = result.hasNextPage,
-                )
+            try {
+                val result = repository.searchByAuthor(author = cleanAuthor, page = 1)
+                _uiState.update {
+                    it.copy(
+                        isAuthorSearching = false,
+                        authorThreads = result.threads,
+                        authorSearchNotice = result.siteNotice,
+                        authorSearchPage = result.currentPage,
+                        authorSearchSid = result.searchSessionId,
+                        authorSearchNextUrl = result.nextPageUrl,
+                        authorSearchHasMore = result.hasNextPage,
+                    )
+                }
+                observeAuthorPreviews(result.threads)
+            } finally {
+                if (inFlightAuthorKey == cleanAuthor) {
+                    inFlightAuthorKey = null
+                }
             }
-            observeAuthorPreviews(result.threads)
         }
     }
 
@@ -720,6 +732,7 @@ class Stage2DebugViewModel(
     fun closeAuthorThreadsSheet() {
         authorSearchJob?.cancel()
         authorPreviewObserveJob?.cancel()
+        inFlightAuthorKey = null
         _uiState.update {
             it.copy(
                 authorSheetAuthor = null,
