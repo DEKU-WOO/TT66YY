@@ -13,6 +13,7 @@ import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.T66yHttpClient
 import com.tt66yy.reader.data.parser.HtmlParseUtils
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,7 +52,10 @@ class PreviewPrefetchManager(
     private val httpClient: T66yHttpClient,
     private val json: Json,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        AppLogger.e("Prefetch", "后台预取协程未捕获异常", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val semaphore = Semaphore(permits = MAX_CONCURRENCY)
 
     private val inFlightSet: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
@@ -235,101 +239,117 @@ class PreviewPrefetchManager(
         cancelPending()
     }
 
+    /**
+     * 基于迭代器 hasNext() 安全生成并发集合快照，彻底避免 Kotlin `Collection.toSet()` 在 size==1 时
+     * 触发 ConcurrentHashMap$KeyIterator.next() 的 TOCTOU NoSuchElementException 竞态闪退。
+     */
+    private fun snapshotInFlightTids(): Set<String> = buildSet {
+        for (id in inFlightSet) {
+            add(id)
+        }
+    }
+
     private suspend fun prefetchSingleThread(
         thread: ThreadSummary,
         sessionFid: Int,
         sessionPage: Int,
     ) {
-        if (isCircuitOpen()) return
-        if (sessionFid != activeBoardFid || sessionPage != activePage) return
-
         val tid = thread.tid
-        val existing = previewCacheDao.getByTid(tid)
-        if (existing != null) {
-            if (!needsThumbnailBackfill(existing)) return
-            if (!inFlightSet.add(tid)) return
-            _inFlightTids.value = inFlightSet.toSet()
-            try {
-                val urls = runCatching {
-                    json.decodeFromString<List<String>>(existing.previewImagesJson)
-                }.getOrDefault(emptyList()).take(MAX_PREVIEW_IMAGES)
-                if (urls.isNotEmpty()) {
-                    downloadAndStoreThumbnails(tid, urls, sessionFid, sessionPage)
+        try {
+            if (isCircuitOpen()) return
+            if (sessionFid != activeBoardFid || sessionPage != activePage) return
+
+            val existing = previewCacheDao.getByTid(tid)
+            if (existing != null) {
+                if (!needsThumbnailBackfill(existing)) return
+                if (!inFlightSet.add(tid)) return
+                _inFlightTids.value = snapshotInFlightTids()
+                try {
+                    val urls = runCatching {
+                        json.decodeFromString<List<String>>(existing.previewImagesJson)
+                    }.getOrDefault(emptyList()).take(MAX_PREVIEW_IMAGES)
+                    if (urls.isNotEmpty()) {
+                        downloadAndStoreThumbnails(tid, urls, sessionFid, sessionPage)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLogger.e("Prefetch", "补齐缩略图异常 tid=$tid", t)
+                } finally {
+                    inFlightSet.remove(tid)
+                    _inFlightTids.value = snapshotInFlightTids()
                 }
+                return
+            }
+
+            if (!inFlightSet.add(tid)) return
+            _inFlightTids.value = snapshotInFlightTids()
+
+            try {
+                // 防风控随机抖动延迟：350ms ~ 750ms
+                val jitterMs = Random.nextLong(MIN_REQUEST_DELAY_MS, MAX_REQUEST_DELAY_MS + 1)
+                delay(jitterMs)
+
+                if (isCircuitOpen() || sessionFid != activeBoardFid || sessionPage != activePage) {
+                    return
+                }
+
+                val baseUrl = httpClient.activeBaseUrl
+                val targetUrl = httpClient.buildUrl(
+                    thread.relativeUrl.ifBlank { "read.php?tid=$tid" },
+                    baseUrl,
+                )
+                // 后台预取关闭自动故障转移，精准捕获 403/429 并熔断暂停 60 秒
+                val fetch = httpClient.getHtml(targetUrl, allowFailover = false)
+                val statusCode = fetch.diagnostics.httpStatusCode
+                if (statusCode == 403 || statusCode == 429) {
+                    tripCircuitBreaker()
+                    return
+                }
+                if (!fetch.isSuccessful || fetch.html.isBlank()) {
+                    return
+                }
+
+                val doc = Jsoup.parse(fetch.html)
+                val firstFloor = doc.selectFirst("div.t.t2, table.t_one, div.t2") ?: doc.body()
+                val firstContent = doc.selectFirst("div.tpc_content, div.tpc_cont, td.tpc_content")
+
+                val allImages = HtmlParseUtils.extractContentImages(firstContent, baseUrl)
+                val previewImages = allImages.take(MAX_PREVIEW_IMAGES)
+                val summary = HtmlParseUtils.extractTextSummary(firstContent, maxChars = 52)
+                val authorUid = HtmlParseUtils.extractAuthorIdFromScript(fetch.html)
+                    ?: HtmlParseUtils.extractUidFromElement(firstFloor)
+                    ?: HtmlParseUtils.extractUidFromElement(doc.body())
+
+                // 先落盘 256×256 WebP 缩略图，再写入 PreviewCacheEntity，保证 [缓存] 角标与缩略图真实联动
+                val isMediaOrBt = BoardType.fromFid(thread.fid).detailMode != DetailMode.TEXT_READER
+                if (isMediaOrBt && previewImages.isNotEmpty()) {
+                    downloadAndStoreThumbnails(tid, previewImages, sessionFid, sessionPage)
+                }
+
+                val entity = PreviewCacheEntity(
+                    tid = tid,
+                    fid = thread.fid,
+                    previewImagesJson = json.encodeToString(previewImages),
+                    totalImageCount = allImages.size,
+                    textSummary = summary,
+                    authorUid = authorUid,
+                    updatedAt = System.currentTimeMillis(),
+                )
+                previewCacheDao.upsert(entity)
+                freshlyFetchedTids.value = freshlyFetchedTids.value + tid
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
-                AppLogger.e("Prefetch", "补齐缩略图异常 tid=$tid", e)
+            } catch (t: Throwable) {
+                AppLogger.e("Prefetch", "预览预取异常 tid=$tid", t)
             } finally {
                 inFlightSet.remove(tid)
-                _inFlightTids.value = inFlightSet.toSet()
+                _inFlightTids.value = snapshotInFlightTids()
             }
-            return
-        }
-
-        if (!inFlightSet.add(tid)) return
-        _inFlightTids.value = inFlightSet.toSet()
-
-        try {
-            // 防风控随机抖动延迟：350ms ~ 750ms
-            val jitterMs = Random.nextLong(MIN_REQUEST_DELAY_MS, MAX_REQUEST_DELAY_MS + 1)
-            delay(jitterMs)
-
-            if (isCircuitOpen() || sessionFid != activeBoardFid || sessionPage != activePage) {
-                return
-            }
-
-            val baseUrl = httpClient.activeBaseUrl
-            val targetUrl = httpClient.buildUrl(
-                thread.relativeUrl.ifBlank { "read.php?tid=$tid" },
-                baseUrl,
-            )
-            // 后台预取关闭自动故障转移，精准捕获 403/429 并熔断暂停 60 秒
-            val fetch = httpClient.getHtml(targetUrl, allowFailover = false)
-            val statusCode = fetch.diagnostics.httpStatusCode
-            if (statusCode == 403 || statusCode == 429) {
-                tripCircuitBreaker()
-                return
-            }
-            if (!fetch.isSuccessful || fetch.html.isBlank()) {
-                return
-            }
-
-            val doc = Jsoup.parse(fetch.html)
-            val firstFloor = doc.selectFirst("div.t.t2, table.t_one, div.t2") ?: doc.body()
-            val firstContent = doc.selectFirst("div.tpc_content, div.tpc_cont, td.tpc_content")
-
-            val allImages = HtmlParseUtils.extractContentImages(firstContent, baseUrl)
-            val previewImages = allImages.take(MAX_PREVIEW_IMAGES)
-            val summary = HtmlParseUtils.extractTextSummary(firstContent, maxChars = 52)
-            val authorUid = HtmlParseUtils.extractAuthorIdFromScript(fetch.html)
-                ?: HtmlParseUtils.extractUidFromElement(firstFloor)
-                ?: HtmlParseUtils.extractUidFromElement(doc.body())
-
-            // 先落盘 256×256 WebP 缩略图，再写入 PreviewCacheEntity，保证 [缓存] 角标与缩略图真实联动
-            val isMediaOrBt = BoardType.fromFid(thread.fid).detailMode != DetailMode.TEXT_READER
-            if (isMediaOrBt && previewImages.isNotEmpty()) {
-                downloadAndStoreThumbnails(tid, previewImages, sessionFid, sessionPage)
-            }
-
-            val entity = PreviewCacheEntity(
-                tid = tid,
-                fid = thread.fid,
-                previewImagesJson = json.encodeToString(previewImages),
-                totalImageCount = allImages.size,
-                textSummary = summary,
-                authorUid = authorUid,
-                updatedAt = System.currentTimeMillis(),
-            )
-            previewCacheDao.upsert(entity)
-            freshlyFetchedTids.value = freshlyFetchedTids.value + tid
         } catch (ce: CancellationException) {
             throw ce
-        } catch (e: Exception) {
-            AppLogger.e("Prefetch", "预览预取异常 tid=$tid", e)
-        } finally {
-            inFlightSet.remove(tid)
-            _inFlightTids.value = inFlightSet.toSet()
+        } catch (t: Throwable) {
+            AppLogger.e("Prefetch", "Prefetch error for tid=$tid", t)
         }
     }
 
