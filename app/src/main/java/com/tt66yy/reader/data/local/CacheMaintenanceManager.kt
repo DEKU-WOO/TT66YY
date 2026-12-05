@@ -11,6 +11,8 @@ data class CacheDashboardStats(
     val textCachedThreads: Int = 0,
     val mediaAndBtCachedThreads: Int = 0,
     val incompleteThreadsInCurrentList: Int = 0,
+    val thumbnailCount: Int = 0,
+    val thumbnailBytes: Long = 0L,
     val diskImageFileCount: Int = 0,
     val dbSizeBytes: Long = 0L,
     val imageCacheSizeBytes: Long = 0L,
@@ -38,6 +40,8 @@ data class CacheCleanSummary(
 class CacheMaintenanceManager(
     private val appContext: Context,
     private val previewCacheDao: PreviewCacheDao,
+    private val thumbnailDao: ThumbnailDao,
+    private val thumbnailStore: ThumbnailStore,
     private val settingsPreferences: SettingsPreferences,
 ) {
     val imageCacheDir: File
@@ -50,6 +54,8 @@ class CacheMaintenanceManager(
             val textCount = previewCacheDao.countTextThreads()
             val mediaBtCount = previewCacheDao.countMediaAndBtThreads()
             val oldest = previewCacheDao.oldestUpdatedAt()
+            val thumbCount = runCatching { thumbnailDao.getTotalCount() }.getOrDefault(0)
+            val thumbBytes = runCatching { thumbnailDao.getTotalBytes() }.getOrDefault(0L)
 
             val dbSize = calculateDatabaseSizeBytes()
             val imageFiles = listCacheDataFiles()
@@ -60,6 +66,8 @@ class CacheMaintenanceManager(
                 textCachedThreads = textCount,
                 mediaAndBtCachedThreads = mediaBtCount,
                 incompleteThreadsInCurrentList = incompleteCountInCurrentList,
+                thumbnailCount = thumbCount,
+                thumbnailBytes = thumbBytes,
                 diskImageFileCount = imageFiles.size,
                 dbSizeBytes = dbSize,
                 imageCacheSizeBytes = imageSize,
@@ -81,9 +89,10 @@ class CacheMaintenanceManager(
         var removedFiles = 0
         var freedBytes = 0L
 
-        // 1. 按时间淘汰过期 Room 索引
+        // 1. 按时间淘汰过期 Room 索引与过期缩略图
         runCatching {
             removedDbRows = previewCacheDao.deleteExpired(expireBefore)
+            thumbnailDao.deleteOlderThan(expireBefore)
         }
 
         // 2. 按时间淘汰过期图片磁盘缓存文件（跳过 journal 元数据文件）
@@ -134,6 +143,8 @@ class CacheMaintenanceManager(
         val beforeFiles = listCacheDataFiles()
         val beforeImageBytes = beforeFiles.sumOf { it.length() }
         val removedDbRows = runCatching { previewCacheDao.clearAll() }.getOrDefault(0)
+        runCatching { thumbnailDao.deleteAll() }
+        thumbnailStore.clearMemoryCache()
 
         runCatching {
             val loader = SingletonImageLoader.get(appContext)

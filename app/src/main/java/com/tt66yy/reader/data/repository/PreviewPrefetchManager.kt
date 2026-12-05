@@ -3,6 +3,11 @@ package com.tt66yy.reader.data.repository
 import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.PreviewCacheDao
 import com.tt66yy.reader.data.local.PreviewCacheEntity
+import com.tt66yy.reader.data.local.ThumbnailDao
+import com.tt66yy.reader.data.local.ThumbnailEntity
+import com.tt66yy.reader.data.local.ThumbnailStore
+import com.tt66yy.reader.data.model.BoardType
+import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.T66yHttpClient
@@ -19,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -40,6 +46,8 @@ import kotlin.random.Random
  */
 class PreviewPrefetchManager(
     private val previewCacheDao: PreviewCacheDao,
+    private val thumbnailDao: ThumbnailDao,
+    private val thumbnailStore: ThumbnailStore,
     private val httpClient: T66yHttpClient,
     private val json: Json,
 ) {
@@ -93,6 +101,11 @@ class PreviewPrefetchManager(
                 )
             }
         }
+    }
+
+    fun observeAvailableThumbnailTids(tids: List<String>): Flow<Set<String>> {
+        if (tids.isEmpty()) return flowOf(emptySet())
+        return thumbnailDao.observeAvailableThumbnailTids(tids).map { it.toSet() }
     }
 
     /**
@@ -190,9 +203,9 @@ class PreviewPrefetchManager(
                     }
                 } ?: break
 
-                // 跳过已存在缓存的条目（直接不占并发信号量）
+                // 跳过已存在缓存且缩略图已就绪的条目（旧缓存若缺缩略图则允许进入后台顺带补齐）
                 val existing = runCatching { previewCacheDao.getByTid(nextThread.tid) }.getOrNull()
-                if (existing != null) {
+                if (existing != null && !needsThumbnailBackfill(existing)) {
                     continue
                 }
 
@@ -232,7 +245,27 @@ class PreviewPrefetchManager(
 
         val tid = thread.tid
         val existing = previewCacheDao.getByTid(tid)
-        if (existing != null) return
+        if (existing != null) {
+            if (!needsThumbnailBackfill(existing)) return
+            if (!inFlightSet.add(tid)) return
+            _inFlightTids.value = inFlightSet.toSet()
+            try {
+                val urls = runCatching {
+                    json.decodeFromString<List<String>>(existing.previewImagesJson)
+                }.getOrDefault(emptyList()).take(MAX_PREVIEW_IMAGES)
+                if (urls.isNotEmpty()) {
+                    downloadAndStoreThumbnails(tid, urls, sessionFid, sessionPage)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppLogger.e("Prefetch", "补齐缩略图异常 tid=$tid", e)
+            } finally {
+                inFlightSet.remove(tid)
+                _inFlightTids.value = inFlightSet.toSet()
+            }
+            return
+        }
 
         if (!inFlightSet.add(tid)) return
         _inFlightTids.value = inFlightSet.toSet()
@@ -273,6 +306,12 @@ class PreviewPrefetchManager(
                 ?: HtmlParseUtils.extractUidFromElement(firstFloor)
                 ?: HtmlParseUtils.extractUidFromElement(doc.body())
 
+            // 先落盘 256×256 WebP 缩略图，再写入 PreviewCacheEntity，保证 [缓存] 角标与缩略图真实联动
+            val isMediaOrBt = BoardType.fromFid(thread.fid).detailMode != DetailMode.TEXT_READER
+            if (isMediaOrBt && previewImages.isNotEmpty()) {
+                downloadAndStoreThumbnails(tid, previewImages, sessionFid, sessionPage)
+            }
+
             val entity = PreviewCacheEntity(
                 tid = tid,
                 fid = thread.fid,
@@ -291,6 +330,41 @@ class PreviewPrefetchManager(
         } finally {
             inFlightSet.remove(tid)
             _inFlightTids.value = inFlightSet.toSet()
+        }
+    }
+
+    private suspend fun needsThumbnailBackfill(entity: PreviewCacheEntity): Boolean {
+        if (BoardType.fromFid(entity.fid).detailMode == DetailMode.TEXT_READER) return false
+        val urls = runCatching {
+            json.decodeFromString<List<String>>(entity.previewImagesJson)
+        }.getOrDefault(emptyList())
+        if (urls.isEmpty()) return false
+        val savedCount = runCatching { thumbnailDao.countByTid(entity.tid) }.getOrDefault(0)
+        return savedCount == 0
+    }
+
+    private suspend fun downloadAndStoreThumbnails(
+        tid: String,
+        previewUrls: List<String>,
+        sessionFid: Int,
+        sessionPage: Int,
+    ) {
+        val generated = mutableListOf<ThumbnailEntity>()
+        previewUrls.take(MAX_PREVIEW_IMAGES).forEachIndexed { slotIdx, imgUrl ->
+            if (isCircuitOpen() || sessionFid != activeBoardFid || sessionPage != activePage) {
+                return@forEachIndexed
+            }
+            val thumb = thumbnailStore.fetchAndCompressThumbnail(
+                tid = tid,
+                slotIndex = slotIdx,
+                imageUrl = imgUrl,
+            )
+            if (thumb != null) {
+                generated.add(thumb)
+            }
+        }
+        if (generated.isNotEmpty()) {
+            runCatching { thumbnailDao.upsertThumbnails(generated) }
         }
     }
 

@@ -9,6 +9,7 @@ import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheDashboardStats
 import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.LogDisplaySnapshot
+import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardType
@@ -92,6 +93,7 @@ data class Stage2DebugUiState(
     val boardPageResult: BoardPageResult? = null,
     val previews: Map<String, ThreadPreview> = emptyMap(),
     val inFlightPreviewTids: Set<String> = emptySet(),
+    val availableThumbnailTids: Set<String> = emptySet(),
     // 搜索模式状态
     val searchKeyword: String = "",
     val isSearching: Boolean = false,
@@ -126,7 +128,11 @@ class Stage2DebugViewModel(
     private val _uiState = MutableStateFlow(Stage2DebugUiState())
     val uiState: StateFlow<Stage2DebugUiState> = _uiState.asStateFlow()
 
+    val thumbnailStore: ThumbnailStore
+        get() = repository.thumbnailStore
+
     private var previewObserveJob: Job? = null
+    private var thumbnailObserveJob: Job? = null
     private var boardLoadJob: Job? = null
     private var detailLoadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -374,11 +380,17 @@ class Stage2DebugViewModel(
     }
 
     private fun bindPreviewsAndPrefetch(fid: Int, page: Int, threads: List<ThreadSummary>) {
+        thumbnailObserveJob?.cancel()
         val tids = threads.map { it.tid }
         if (tids.isNotEmpty()) {
             previewObserveJob = viewModelScope.launch {
                 repository.observePreviews(tids).collect { previewMap ->
                     _uiState.update { it.copy(previews = previewMap) }
+                }
+            }
+            thumbnailObserveJob = viewModelScope.launch {
+                repository.observeAvailableThumbnailTids(tids).collect { thumbTids ->
+                    _uiState.update { it.copy(availableThumbnailTids = thumbTids) }
                 }
             }
             repository.startBoardPrefetchSession(fid, page, threads)

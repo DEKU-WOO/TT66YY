@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -76,6 +77,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -108,6 +110,7 @@ import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import com.tt66yy.reader.data.local.AppLogger
+import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
@@ -190,6 +193,8 @@ fun Stage2DebugScreen(
                 author = sheetAuthor,
                 threads = uiState.authorThreads,
                 previews = uiState.authorPreviews,
+                thumbnailStore = viewModel.thumbnailStore,
+                availableThumbnailTids = uiState.availableThumbnailTids,
                 isSearching = uiState.isAuthorSearching,
                 isLoadingMore = uiState.isAuthorLoadingMore,
                 hasMore = uiState.authorSearchHasMore,
@@ -265,6 +270,7 @@ fun Stage2DebugScreen(
                 DebugSubMode.BOARD_LIST -> BoardListDebugPane(
                     uiState = uiState,
                     listState = currentListState,
+                    thumbnailStore = viewModel.thumbnailStore,
                     onViewportChanged = viewModel::onListViewportChanged,
                     onRefresh = {
                         viewModel.loadBoardPage(
@@ -662,6 +668,7 @@ private fun SubModeBar(
 private fun BoardListDebugPane(
     uiState: Stage2DebugUiState,
     listState: LazyListState,
+    thumbnailStore: ThumbnailStore,
     onViewportChanged: (Int, Int) -> Unit,
     onRefresh: () -> Unit,
     onPrevPage: () -> Unit,
@@ -765,6 +772,8 @@ private fun BoardListDebugPane(
                         thread = thread,
                         detailMode = uiState.selectedBoard.detailMode,
                         preview = uiState.previews[thread.tid],
+                        thumbnailStore = thumbnailStore,
+                        hasRoomThumbnail = thread.tid in uiState.availableThumbnailTids,
                         isInFlight = thread.tid in uiState.inFlightPreviewTids,
                         showCacheBadge = true,
                         onClick = { onThreadClick(thread) },
@@ -841,6 +850,8 @@ internal fun ThreadDebugCard(
     thread: ThreadSummary,
     detailMode: DetailMode,
     preview: ThreadPreview?,
+    thumbnailStore: ThumbnailStore? = null,
+    hasRoomThumbnail: Boolean = false,
     isInFlight: Boolean,
     showCacheBadge: Boolean,
     boardTag: String? = null,
@@ -908,13 +919,6 @@ internal fun ThreadDebugCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         preview.previewImages.take(4).forEachIndexed { idx, imgUrl ->
-                            val thumbRequest = remember(imgUrl) {
-                                ImageRequest.Builder(context)
-                                    .data(imgUrl)
-                                    .size(320, 320)
-                                    .precision(Precision.INEXACT)
-                                    .build()
-                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -922,10 +926,12 @@ internal fun ThreadDebugCard(
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                             ) {
-                                AsyncImage(
-                                    model = thumbRequest,
-                                    contentDescription = "预览图 ${idx + 1}",
-                                    contentScale = ContentScale.Crop,
+                                LocalThumbnailSlot(
+                                    tid = thread.tid,
+                                    slotIndex = idx,
+                                    fallbackUrl = imgUrl,
+                                    thumbnailStore = thumbnailStore,
+                                    hasRoomThumbnail = hasRoomThumbnail,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                                 if (idx == preview.previewImages.take(4).lastIndex && preview.totalImageCount > 0) {
@@ -959,6 +965,61 @@ internal fun ThreadDebugCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * 列表 4 图预览槽位：
+ * 1. 优先同步读取内存 LruCache（0ms 零闪烁）；
+ * 2. 未命中时异步读取 Room 独立缩略图表并回填内存缓存；
+ * 3. 尚未生成本地缩略图时优雅回退 Coil AsyncImage（限制 256×256）兜底。
+ */
+@Composable
+private fun LocalThumbnailSlot(
+    tid: String,
+    slotIndex: Int,
+    fallbackUrl: String,
+    thumbnailStore: ThumbnailStore?,
+    hasRoomThumbnail: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val memoryBitmap = remember(tid, slotIndex, thumbnailStore) {
+        thumbnailStore?.getFromMemory(tid, slotIndex)
+    }
+    val localBitmap by produceState(
+        initialValue = memoryBitmap,
+        key1 = tid,
+        key2 = slotIndex,
+        key3 = hasRoomThumbnail,
+    ) {
+        if (value == null && thumbnailStore != null) {
+            value = thumbnailStore.loadThumbnailBitmap(tid, slotIndex)
+        }
+    }
+
+    val resolved = localBitmap
+    if (resolved != null) {
+        Image(
+            bitmap = resolved,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        val context = LocalContext.current
+        val fallbackRequest = remember(fallbackUrl) {
+            ImageRequest.Builder(context)
+                .data(fallbackUrl)
+                .size(256, 256)
+                .precision(Precision.INEXACT)
+                .build()
+        }
+        AsyncImage(
+            model = fallbackRequest,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
     }
 }
 

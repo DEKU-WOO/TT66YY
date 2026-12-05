@@ -7,6 +7,7 @@ import com.tt66yy.reader.data.local.CacheMaintenanceManager
 import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.ImageSaver
 import com.tt66yy.reader.data.local.SettingsPreferences
+import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.local.WebDavConfig
 import com.tt66yy.reader.data.model.AuthorSearchResult
 import com.tt66yy.reader.data.model.BoardPageResult
@@ -66,6 +67,7 @@ class T66yRepository(
     private val threadDetailParser: ThreadDetailParser,
     private val searchParser: SearchParser,
     private val previewPrefetchManager: PreviewPrefetchManager,
+    val thumbnailStore: ThumbnailStore,
     private val authClient: T66yAuthClient,
     private val webDavClient: WebDavClient,
     private val btTorrentDownloader: BtTorrentDownloader,
@@ -219,6 +221,9 @@ class T66yRepository(
 
     fun observePreviews(tids: List<String>): Flow<Map<String, ThreadPreview>> =
         previewPrefetchManager.observePreviews(tids)
+
+    fun observeAvailableThumbnailTids(tids: List<String>): Flow<Set<String>> =
+        previewPrefetchManager.observeAvailableThumbnailTids(tids)
 
     fun startBoardPrefetchSession(fid: Int, page: Int, threads: List<ThreadSummary>) {
         previewPrefetchManager.startBoardSession(fid, page, threads)

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
@@ -56,6 +57,8 @@ fun AuthorThreadsBottomSheet(
     author: String,
     threads: List<ThreadSummary>,
     previews: Map<String, ThreadPreview>,
+    thumbnailStore: ThumbnailStore,
+    availableThumbnailTids: Set<String>,
     isSearching: Boolean,
     isLoadingMore: Boolean,
     hasMore: Boolean,
@@ -205,6 +208,8 @@ fun AuthorThreadsBottomSheet(
                                 thread = thread,
                                 detailMode = (board ?: BoardType.LITERATURE).detailMode,
                                 preview = previews[thread.tid],
+                                thumbnailStore = thumbnailStore,
+                                hasRoomThumbnail = thread.tid in availableThumbnailTids,
                                 isInFlight = false,
                                 showCacheBadge = false,
                                 boardTag = boardTag,

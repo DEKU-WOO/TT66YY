@@ -6,6 +6,7 @@ import com.tt66yy.reader.data.local.DomainPreferences
 import com.tt66yy.reader.data.local.ImageSaver
 import com.tt66yy.reader.data.local.SettingsPreferences
 import com.tt66yy.reader.data.local.TT66YYDatabase
+import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.network.BtTorrentDownloader
 import com.tt66yy.reader.data.network.DomainManager
 import com.tt66yy.reader.data.network.NetworkClientFactory
@@ -78,10 +79,19 @@ class AppContainer(context: Context) {
         TT66YYDatabase.create(appContext)
     }
 
+    val thumbnailStore: ThumbnailStore by lazy {
+        ThumbnailStore(
+            thumbnailDao = database.thumbnailDao(),
+            imageOkHttpClient = imageOkHttpClient,
+        )
+    }
+
     val cacheMaintenanceManager: CacheMaintenanceManager by lazy {
         CacheMaintenanceManager(
             appContext = appContext,
             previewCacheDao = database.previewCacheDao(),
+            thumbnailDao = database.thumbnailDao(),
+            thumbnailStore = thumbnailStore,
             settingsPreferences = settingsPreferences,
         )
     }
@@ -109,6 +119,8 @@ class AppContainer(context: Context) {
     val previewPrefetchManager: PreviewPrefetchManager by lazy {
         PreviewPrefetchManager(
             previewCacheDao = database.previewCacheDao(),
+            thumbnailDao = database.thumbnailDao(),
+            thumbnailStore = thumbnailStore,
             httpClient = httpClient,
             json = json,
         )
@@ -151,6 +163,7 @@ class AppContainer(context: Context) {
             threadDetailParser = threadDetailParser,
             searchParser = searchParser,
             previewPrefetchManager = previewPrefetchManager,
+            thumbnailStore = thumbnailStore,
             authClient = authClient,
             webDavClient = webDavClient,
             btTorrentDownloader = btTorrentDownloader,

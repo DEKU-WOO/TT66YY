@@ -6,12 +6,13 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [PreviewCacheEntity::class],
-    version = 1,
+    entities = [PreviewCacheEntity::class, ThumbnailEntity::class],
+    version = 2,
     exportSchema = false,
 )
 abstract class TT66YYDatabase : RoomDatabase() {
     abstract fun previewCacheDao(): PreviewCacheDao
+    abstract fun thumbnailDao(): ThumbnailDao
 
     companion object {
         private const val DB_NAME = "tt66yy_reader.db"

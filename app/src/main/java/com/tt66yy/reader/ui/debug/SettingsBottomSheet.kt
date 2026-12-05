@@ -560,8 +560,15 @@ fun SettingsBottomSheet(
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
+                    val thumbMb = stats.thumbnailBytes / (1024.0 * 1024.0)
                     Text(
-                        text = "磁盘图片缓存：已存 ${stats.diskImageFileCount} 个文件",
+                        text = String.format(
+                            Locale.US,
+                            "Room 缩略图：已存 %d 张 (%.2f MB) | 磁盘大图：%d 个文件",
+                            stats.thumbnailCount,
+                            thumbMb,
+                            stats.diskImageFileCount,
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurface,
