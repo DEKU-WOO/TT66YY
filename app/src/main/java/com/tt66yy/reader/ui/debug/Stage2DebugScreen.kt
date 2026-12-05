@@ -487,8 +487,6 @@ fun Stage2DebugScreen(
             state = uiState.settingsSheet,
             maxSheetHeightDp = lockedMaxSheetHeightDp,
             onDismiss = { showSettingsSheet = false },
-            onSubmitLogin = viewModel::submitT66yLogin,
-            onRefreshCaptcha = viewModel::refreshLoginCaptcha,
             onImportCookieLogin = viewModel::importCookieLogin,
             onOpenWebViewLogin = { showWebViewLoginDialog = true },
             onLogout = viewModel::logoutT66y,

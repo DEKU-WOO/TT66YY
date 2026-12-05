@@ -1,8 +1,6 @@
 package com.tt66yy.reader.ui.debug
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,8 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,20 +21,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -57,11 +47,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -81,13 +69,14 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 红线精准限高三段式设置底部弹窗：
+ * 红线精准限高设置底部弹窗：
  * - 最大高度严格限制为 `maxSheetHeightDp`（屏幕可用高度 - 顶部控制区底边），确保最高仅盖住版块标签行，绝不遮挡上方调试控制区；
- * - 内层 `verticalScroll + imePadding`，每个 `OutlinedTextField` 绑定 `BringIntoViewRequester` 确保软键盘不遮挡；
- * - 严格三段式结构：
- *   1. 草榴登录信息（常态无验证占位，触发安全提问/验证码时动态向下展开）；
- *   2. 飞牛 WebDAV 信息（网址/用户名/密码/指定文件夹 + 专属测试连接按钮）；
- *   3. 极客等宽缓存仪表盘 + 留新清旧配置条 + 并排双清理按钮。
+ * - 内层 `verticalScroll` + 外层悬浮卡片 `imePadding`，每个 `OutlinedTextField` 绑定 `BringIntoViewRequester` 确保软键盘不遮挡；
+ * - 清晰四段结构：
+ *   1. 草榴登录信息（内置网页登录 + Cookie 粘贴登录）；
+ *   2. WebDAV 信息（网址/用户名/密码/指定文件夹 + 专属测试连接按钮）；
+ *   3. 缓存明细仪表盘 + 留新清旧配置条 + 并排双清理按钮；
+ *   4. 运行与崩溃日志。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,8 +84,6 @@ fun SettingsBottomSheet(
     state: SettingsSheetUiState,
     maxSheetHeightDp: Dp,
     onDismiss: () -> Unit,
-    onSubmitLogin: (username: String, password: String, question: String, answer: String, gdcode: String) -> Unit,
-    onRefreshCaptcha: () -> Unit,
     onImportCookieLogin: (rawCookie: String, customUserAgent: String) -> Unit,
     onOpenWebViewLogin: () -> Unit,
     onLogout: () -> Unit,
@@ -138,15 +125,9 @@ fun SettingsBottomSheet(
         }
     }
 
-    // 第一段：草榴登录输入状态
-    var t66yUsername by remember { mutableStateOf(state.authSession.username) }
-    var t66yPassword by remember { mutableStateOf("") }
-    var selectedQuestionValue by remember { mutableStateOf("0") }
-    var questionAnswer by remember { mutableStateOf("") }
-    var captchaInput by remember { mutableStateOf("") }
+    // 第一段：草榴 Cookie 登录输入状态
     var rawCookieInput by remember { mutableStateOf("") }
     var customUaInput by remember { mutableStateOf(state.customUserAgent) }
-    var questionMenuExpanded by remember { mutableStateOf(false) }
     var showClearAllCacheConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.customUserAgent) {
@@ -155,7 +136,7 @@ fun SettingsBottomSheet(
         }
     }
 
-    // 第二段：飞牛 WebDAV 输入状态（随 DataStore 首次同步）
+    // 第二段：WebDAV 输入状态（随 DataStore 首次同步）
     var davUrl by remember { mutableStateOf(state.webDavConfig.url) }
     var davUser by remember { mutableStateOf(state.webDavConfig.username) }
     var davPass by remember { mutableStateOf(state.webDavConfig.password) }
@@ -167,12 +148,6 @@ fun SettingsBottomSheet(
         if (davPass.isBlank() && state.webDavConfig.password.isNotBlank()) davPass = state.webDavConfig.password
         if (davFolder == WebDavConfig.DEFAULT_FOLDER && state.webDavConfig.folder.isNotBlank()) {
             davFolder = state.webDavConfig.folder
-        }
-    }
-
-    LaunchedEffect(state.authSession.username) {
-        if (t66yUsername.isBlank() && state.authSession.username.isNotBlank()) {
-            t66yUsername = state.authSession.username
         }
     }
 
@@ -257,171 +232,6 @@ fun SettingsBottomSheet(
                 Text("内置网页登录（免手动抓 Cookie）")
             }
 
-            FocusBringIntoViewTextField(
-                value = t66yUsername,
-                onValueChange = { t66yUsername = it },
-                label = "账号",
-                singleLine = true,
-                imeAction = ImeAction.Next,
-            )
-            FocusBringIntoViewTextField(
-                value = t66yPassword,
-                onValueChange = { t66yPassword = it },
-                label = "密码",
-                singleLine = true,
-                isPassword = true,
-                imeAction = ImeAction.Done,
-            )
-
-            // 动态伸缩验证区（常态 0 高度，仅触发安全提问或图形验证码时展开）
-            if (state.requireSecurityQuestion) {
-                val selectedLabel = state.securityQuestions
-                    .firstOrNull { it.first == selectedQuestionValue }
-                    ?.second
-                    ?: "选择安全提问"
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { questionMenuExpanded = true },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "安全提问：$selectedLabel",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = questionMenuExpanded,
-                        onDismissRequest = { questionMenuExpanded = false },
-                    ) {
-                        state.securityQuestions.forEach { (value, label) ->
-                            DropdownMenuItem(
-                                text = { Text(label, style = MaterialTheme.typography.bodySmall) },
-                                onClick = {
-                                    selectedQuestionValue = value
-                                    questionMenuExpanded = false
-                                },
-                            )
-                        }
-                    }
-                }
-                FocusBringIntoViewTextField(
-                    value = questionAnswer,
-                    onValueChange = { questionAnswer = it },
-                    label = "安全提问答案",
-                    singleLine = true,
-                    imeAction = ImeAction.Next,
-                )
-            }
-
-            if (state.requireCaptcha) {
-                val captchaBitmap = remember(state.captchaBytes) {
-                    state.captchaBytes?.let { bytes ->
-                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-                    }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FocusBringIntoViewTextField(
-                            value = captchaInput,
-                            onValueChange = { captchaInput = it },
-                            label = "图形验证码",
-                            singleLine = true,
-                            imeAction = ImeAction.Done,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier
-                                .size(width = 120.dp, height = 44.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(enabled = !state.isRefreshingCaptcha) { onRefreshCaptcha() },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                when {
-                                    state.isRefreshingCaptcha -> {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.dp,
-                                        )
-                                    }
-
-                                    captchaBitmap != null -> {
-                                        Image(
-                                            bitmap = captchaBitmap,
-                                            contentDescription = "点击刷新验证码",
-                                            contentScale = ContentScale.FillBounds,
-                                            modifier = Modifier.matchParentSize(),
-                                        )
-                                    }
-
-                                    else -> {
-                                        Text(
-                                            text = "点击重试",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onRefreshCaptcha,
-                            enabled = !state.isRefreshingCaptcha,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.height(44.dp),
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = "刷新验证码", modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(2.dp))
-                            Text("刷新", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-            }
-
-            Button(
-                onClick = {
-                    onSubmitLogin(
-                        t66yUsername,
-                        t66yPassword,
-                        selectedQuestionValue,
-                        questionAnswer,
-                        captchaInput,
-                    )
-                },
-                enabled = !state.isLoggingIn && t66yUsername.isNotBlank() && t66yPassword.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (state.isLoggingIn) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("登录中…")
-                } else {
-                    Text("登录 / 测试登录")
-                }
-            }
-
             if (!state.loginFeedback.isNullOrBlank()) {
                 Text(
                     text = state.loginFeedback,
@@ -450,13 +260,19 @@ fun SettingsBottomSheet(
                 enabled = !state.isLoggingIn && !state.isVerifyingLogin && rawCookieInput.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("保存 Cookie 登录")
+                if (state.isLoggingIn) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("保存中…")
+                } else {
+                    Text("保存 Cookie 登录")
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-            // ==================== 第二段：飞牛 WebDAV 信息 ====================
-            SectionHeader(title = "2. 飞牛 WebDAV 信息（种子自动归档）")
+            // ==================== 第二段：WebDAV 信息 ====================
+            SectionHeader(title = "2. WebDAV 信息（种子自动归档）")
 
             FocusBringIntoViewTextField(
                 value = davUrl,
@@ -525,8 +341,8 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-            // ==================== 第三段：极客缓存明细与留新清旧 ====================
-            SectionHeader(title = "3. 极客缓存明细与「留新清旧」管理")
+            // ==================== 第三段：缓存明细与留新清旧 ====================
+            SectionHeader(title = "3. 缓存明细与「留新清旧」管理")
 
             val stats = state.cacheStats
             val totalMb = stats.totalSizeBytes / (1024.0 * 1024.0)
@@ -588,8 +404,8 @@ fun SettingsBottomSheet(
                 }
             }
 
-            // 留新清旧周期切换
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // 留新清旧周期切换（高对比度梦幻紫胶囊高亮）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "自动清理周期（留新清旧）",
                     style = MaterialTheme.typography.labelMedium,
@@ -597,17 +413,17 @@ fun SettingsBottomSheet(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CachePolicyConfig.RETENTION_DAY_OPTIONS.forEach { days ->
-                        FilterChip(
+                        CacheOptionPill(
+                            label = "${days}天",
                             selected = state.cachePolicy.retentionDays == days,
                             onClick = { onSelectRetentionDays(days) },
-                            label = { Text("${days}天", style = MaterialTheme.typography.labelMedium) },
                         )
                     }
                 }
             }
 
-            // 磁盘图片缓存上限切换
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // 磁盘图片缓存上限切换（高对比度梦幻紫胶囊高亮）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "磁盘图片缓存上限（超限自动回收至 83% 水位线）",
                     style = MaterialTheme.typography.labelMedium,
@@ -621,10 +437,10 @@ fun SettingsBottomSheet(
                             2048 -> "2G"
                             else -> "${mb}M"
                         }
-                        FilterChip(
+                        CacheOptionPill(
+                            label = label,
                             selected = state.cachePolicy.imageCacheMaxMb == mb,
                             onClick = { onSelectImageCacheMaxMb(mb) },
-                            label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                         )
                     }
                 }
@@ -838,6 +654,42 @@ fun SettingsBottomSheet(
                 onClearAllCache()
             },
             onDismiss = { showClearAllCacheConfirm = false },
+        )
+    }
+}
+
+@Composable
+private fun CacheOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = CircleShape,
+        color = if (selected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        },
+        border = if (selected) {
+            null
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        },
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
         )
     }
 }

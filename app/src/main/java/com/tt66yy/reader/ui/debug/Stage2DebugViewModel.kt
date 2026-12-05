@@ -24,7 +24,6 @@ import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
-import com.tt66yy.reader.data.network.LoginProbeResult
 import com.tt66yy.reader.data.network.NetworkClientFactory
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.CancellationException
@@ -47,7 +46,7 @@ enum class DebugSubMode(val label: String) {
 }
 
 data class SettingsSheetUiState(
-    // 第一段：草榴登录信息
+    // 第一段：草榴登录信息（内置网页登录 + Cookie 粘贴登录）
     val authSession: AuthSessionState = AuthSessionState(),
     val customUserAgent: String = "",
     val effectiveUserAgent: String = NetworkClientFactory.DESKTOP_CHROME_UA,
@@ -56,16 +55,11 @@ data class SettingsSheetUiState(
     val loginVerified: Boolean? = null,
     val verifiedStatusText: String? = null,
     val loginFeedback: String? = null,
-    val requireSecurityQuestion: Boolean = false,
-    val securityQuestions: List<Pair<String, String>> = LoginProbeResult.DEFAULT_SECURITY_QUESTIONS,
-    val requireCaptcha: Boolean = false,
-    val captchaBytes: ByteArray? = null,
-    val isRefreshingCaptcha: Boolean = false,
-    // 第二段：飞牛 WebDAV
+    // 第二段：WebDAV
     val webDavConfig: WebDavConfig = WebDavConfig(),
     val isTestingWebDav: Boolean = false,
     val webDavFeedback: String? = null,
-    // 第三段：极客缓存仪表盘与留新清旧
+    // 第三段：缓存仪表盘与留新清旧
     val cachePolicy: CachePolicyConfig = CachePolicyConfig(),
     val cacheStats: CacheDashboardStats = CacheDashboardStats(),
     val isCleaningCache: Boolean = false,
@@ -837,67 +831,6 @@ class Stage2DebugViewModel(
         }
     }
 
-    fun submitT66yLogin(
-        username: String,
-        password: String,
-        question: String,
-        answer: String,
-        gdcode: String,
-    ) {
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    settingsSheet = it.settingsSheet.copy(
-                        isLoggingIn = true,
-                        loginFeedback = null,
-                    ),
-                )
-            }
-            val res = repository.loginT66y(
-                username = username,
-                password = password,
-                question = question,
-                answer = answer,
-                gdcode = gdcode,
-            )
-            val currentSheet = _uiState.value.settingsSheet
-            val needCaptcha = if (res.success) false else (res.requireCaptcha || currentSheet.requireCaptcha)
-            val resolvedBytes = if (res.success) null else (res.captchaImageBytes ?: currentSheet.captchaBytes)
-            _uiState.update { s ->
-                s.copy(
-                    settingsSheet = s.settingsSheet.copy(
-                        isLoggingIn = false,
-                        loginFeedback = res.message,
-                        requireCaptcha = needCaptcha,
-                        captchaBytes = resolvedBytes,
-                        requireSecurityQuestion = if (res.success) false else (res.requireSecurityQuestion || s.settingsSheet.requireSecurityQuestion),
-                    ),
-                )
-            }
-            if (needCaptcha && resolvedBytes == null) {
-                refreshLoginCaptcha()
-            }
-        }
-    }
-
-    fun refreshLoginCaptcha() {
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(settingsSheet = it.settingsSheet.copy(isRefreshingCaptcha = true))
-            }
-            val fetch = repository.refreshLoginCaptcha()
-            _uiState.update { state ->
-                state.copy(
-                    settingsSheet = state.settingsSheet.copy(
-                        isRefreshingCaptcha = false,
-                        captchaBytes = fetch.imageBytes ?: state.settingsSheet.captchaBytes,
-                        loginFeedback = fetch.diagnosticMessage ?: state.settingsSheet.loginFeedback,
-                    ),
-                )
-            }
-        }
-    }
-
     fun logoutT66y() {
         viewModelScope.launch {
             repository.logoutT66y()
@@ -907,9 +840,6 @@ class Stage2DebugViewModel(
                         loginFeedback = "已退出登录并清除持久化 Cookie",
                         loginVerified = null,
                         verifiedStatusText = null,
-                        requireCaptcha = false,
-                        captchaBytes = null,
-                        requireSecurityQuestion = false,
                     ),
                 )
             }
@@ -966,9 +896,6 @@ class Stage2DebugViewModel(
                     settingsSheet = it.settingsSheet.copy(
                         isLoggingIn = false,
                         loginFeedback = res.message,
-                        requireCaptcha = if (res.success) false else it.settingsSheet.requireCaptcha,
-                        captchaBytes = if (res.success) null else it.settingsSheet.captchaBytes,
-                        requireSecurityQuestion = if (res.success) false else it.settingsSheet.requireSecurityQuestion,
                     ),
                 )
             }
@@ -994,9 +921,6 @@ class Stage2DebugViewModel(
                     settingsSheet = it.settingsSheet.copy(
                         isLoggingIn = false,
                         loginFeedback = res.message,
-                        requireCaptcha = false,
-                        captchaBytes = null,
-                        requireSecurityQuestion = false,
                     ),
                 )
             }
