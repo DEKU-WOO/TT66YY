@@ -534,20 +534,39 @@ private fun BoardSelectorRow(
 ) {
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         items(BoardType.entries, key = { it.fid }) { board ->
-            FilterChip(
-                selected = board == selectedBoard,
-                onClick = { onSelectBoard(board) },
-                label = {
-                    Text(
-                        text = "${board.displayName}(${board.fid})",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+            val selected = board == selectedBoard
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
                 },
-            )
+                border = if (selected) {
+                    null
+                } else {
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                },
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onSelectBoard(board) },
+            ) {
+                Text(
+                    text = "${board.shortTitle}(${board.fid})",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
         }
     }
 }
@@ -561,7 +580,7 @@ private fun SubModeBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 0.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -1092,9 +1111,12 @@ private fun ThreadDetailDebugView(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val modeLabel = detail?.detailMode?.label ?: BoardType.fromFid(thread.fid).detailMode.label
+                    val effectiveFid = detail?.fid ?: thread.fid
+                    val effectiveTid = detail?.tid ?: thread.tid
+                    val board = BoardType.fromFid(effectiveFid)
+                    val modeLabel = detail?.detailMode?.label ?: board.detailMode.label
                     Text(
-                        text = "tid=${thread.tid} | fid=${thread.fid} | $modeLabel",
+                        text = "tid=$effectiveTid | ${board.shortTitle} fid=$effectiveFid | $modeLabel",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

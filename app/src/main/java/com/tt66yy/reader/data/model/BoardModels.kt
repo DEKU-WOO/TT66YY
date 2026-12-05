@@ -20,16 +20,17 @@ enum class DetailMode(val label: String) {
 enum class BoardType(
     val fid: Int,
     val displayName: String,
+    val shortTitle: String,
     val detailMode: DetailMode,
 ) {
-    LITERATURE(fid = 20, displayName = "成人文學交流區", detailMode = DetailMode.TEXT_READER),
-    TECH(fid = 7, displayName = "技術討論區", detailMode = DetailMode.TEXT_READER),
-    NEW_ERA(fid = 8, displayName = "新時代的我們", detailMode = DetailMode.IMAGE_GALLERY),
-    DAGUERRE(fid = 16, displayName = "達蓋爾的旗幟", detailMode = DetailMode.IMAGE_GALLERY),
-    DOMESTIC_BT(fid = 25, displayName = "國產原創區", detailMode = DetailMode.BT_DOWNLOAD),
-    CN_SUB_BT(fid = 26, displayName = "中字原創區", detailMode = DetailMode.BT_DOWNLOAD),
-    ASIA_UNCENSORED_BT(fid = 2, displayName = "亞洲無碼原創區", detailMode = DetailMode.BT_DOWNLOAD),
-    AI_DECODED_BT(fid = 28, displayName = "AI破解原創區", detailMode = DetailMode.BT_DOWNLOAD);
+    LITERATURE(fid = 20, displayName = "成人文學交流區", shortTitle = "成人文學", detailMode = DetailMode.TEXT_READER),
+    TECH(fid = 7, displayName = "技術討論區", shortTitle = "技術討論", detailMode = DetailMode.TEXT_READER),
+    NEW_ERA(fid = 8, displayName = "新時代的我們", shortTitle = "新時代的我們", detailMode = DetailMode.IMAGE_GALLERY),
+    DAGUERRE(fid = 16, displayName = "達蓋爾的旗幟", shortTitle = "達蓋爾的旗幟", detailMode = DetailMode.IMAGE_GALLERY),
+    DOMESTIC_BT(fid = 25, displayName = "國產原創區", shortTitle = "國產原創", detailMode = DetailMode.BT_DOWNLOAD),
+    CN_SUB_BT(fid = 26, displayName = "中字原創區", shortTitle = "中字原創", detailMode = DetailMode.BT_DOWNLOAD),
+    ASIA_UNCENSORED_BT(fid = 2, displayName = "亞洲無碼原創區", shortTitle = "亞洲無碼", detailMode = DetailMode.BT_DOWNLOAD),
+    AI_DECODED_BT(fid = 28, displayName = "AI破解原創區", shortTitle = "AI破解", detailMode = DetailMode.BT_DOWNLOAD);
 
     companion object {
         fun fromFid(fid: Int): BoardType = entries.firstOrNull { it.fid == fid } ?: LITERATURE
