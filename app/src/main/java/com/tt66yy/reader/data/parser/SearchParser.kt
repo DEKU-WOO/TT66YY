@@ -1,6 +1,7 @@
 package com.tt66yy.reader.data.parser
 
 import android.os.SystemClock
+import com.tt66yy.reader.data.model.AuthorSearchResult
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.SearchResult
@@ -8,6 +9,7 @@ import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.T66yHttpClient
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -22,6 +24,9 @@ class SearchParser(
     private val httpClient: T66yHttpClient,
 ) {
     private val sidRegex = Regex("""[?&](?:sid|searchid)=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val fidParamRegex = Regex("""thread0806\.php\?[^"'\s>]*\bfid=(\d+)""", RegexOption.IGNORE_CASE)
+    private val htmDataFidRegex = Regex("""htm_data/\d+/(\d+)/\d+\.html""", RegexOption.IGNORE_CASE)
+    private val pageParamRegex = Regex("""[?&]page=(\d+)""", RegexOption.IGNORE_CASE)
 
     suspend fun searchInBoard(
         fid: Int,
@@ -125,6 +130,162 @@ class SearchParser(
         )
     }
 
+    /**
+     * 按会员名全站搜索（「搜索會員 -> 按用戶名搜索」）：
+     * - 第 1 页动态请求 `search.php` 解析按用户名搜索表单（提取 action 与隐藏字段），填入 `pwuser` 发送 POST；
+     * - 第 2 页及以上通过提取的 `nextPageUrl` 或 `sid` 无缝翻页；
+     * - 自动解析每条帖子真实所属版块 `fid`（从 `thread0806.php?fid=` 或 `htm_data/.../fid/...` 提取）。
+     */
+    suspend fun searchByAuthor(
+        author: String,
+        page: Int = 1,
+        sid: String? = null,
+        nextPageUrl: String? = null,
+    ): AuthorSearchResult {
+        val cleanAuthor = HtmlParseUtils.cleanAuthorName(author).trim()
+        val safePage = page.coerceAtLeast(1)
+        if (cleanAuthor.isBlank()) {
+            return AuthorSearchResult(
+                author = cleanAuthor,
+                currentPage = safePage,
+                totalPages = 1,
+                hasNextPage = false,
+                searchSessionId = sid,
+                nextPageUrl = null,
+                threads = emptyList(),
+                siteNotice = "作者名为空，无法搜索",
+                diagnostics = NetworkDiagnostics(),
+            )
+        }
+
+        val baseUrl = httpClient.activeBaseUrl
+        val searchUrl = httpClient.buildUrl("search.php", baseUrl)
+        val indexReferer = httpClient.buildUrl("index.php", baseUrl)
+
+        val fetch = if (safePage > 1 && (!nextPageUrl.isNullOrBlank() || !sid.isNullOrBlank())) {
+            val targetUrl = if (!nextPageUrl.isNullOrBlank()) {
+                httpClient.buildUrl(nextPageUrl, baseUrl)
+            } else {
+                httpClient.buildUrl(
+                    "search.php?step=3&sid=$sid&page=$safePage&orderway=postdate&asc=desc",
+                    baseUrl,
+                )
+            }
+            httpClient.getHtml(targetUrl, referer = searchUrl)
+        } else {
+            // 第 1 页：先请求 search.php 定位「按用戶名搜索」表单并动态提取 action 与隐藏 input
+            var targetActionUrl = searchUrl
+            val formFields = linkedMapOf<String, String>()
+            val probeFetch = httpClient.getHtml(searchUrl, referer = indexReferer)
+            if (probeFetch.isSuccessful && probeFetch.html.isNotBlank()) {
+                val probeDoc = Jsoup.parse(probeFetch.html)
+                val authorForm = locateAuthorSearchForm(probeDoc)
+                if (authorForm != null) {
+                    val actionAttr = authorForm.attr("action").trim()
+                    if (actionAttr.isNotBlank()) {
+                        targetActionUrl = HtmlParseUtils.resolveUrl(actionAttr, baseUrl) ?: searchUrl
+                    }
+                    authorForm.select("input[type=hidden][name]").forEach { hidden ->
+                        val name = hidden.attr("name").trim()
+                        if (name.isNotBlank()) {
+                            formFields[name] = hidden.attr("value")
+                        }
+                    }
+                }
+            }
+
+            // 补齐标准按会员名搜索参数
+            formFields.putIfAbsent("step", "2")
+            formFields["pwuser"] = cleanAuthor
+            formFields.putIfAbsent("sch_area", "0")
+            formFields.putIfAbsent("sch_time", "all")
+            formFields.putIfAbsent("orderway", "postdate")
+            formFields.putIfAbsent("asc", "desc")
+            formFields.putIfAbsent("submit", "提 交")
+
+            httpClient.postFormHtml(
+                url = targetActionUrl,
+                formFields = formFields,
+                formCharset = StandardCharsets.UTF_8,
+                referer = searchUrl,
+            )
+        }
+
+        if (!fetch.isSuccessful || fetch.html.isBlank()) {
+            return AuthorSearchResult(
+                author = cleanAuthor,
+                currentPage = safePage,
+                totalPages = safePage,
+                hasNextPage = false,
+                searchSessionId = sid,
+                nextPageUrl = null,
+                threads = emptyList(),
+                siteNotice = fetch.diagnostics.errorMessage ?: "会员搜索请求失败",
+                diagnostics = fetch.diagnostics,
+            )
+        }
+
+        val parseStartMs = SystemClock.elapsedRealtime()
+        val doc = Jsoup.parse(fetch.html)
+        val extractedSid = extractSearchSessionId(fetch.diagnostics.finalUrl, doc) ?: sid
+        val threads = parseSearchThreads(doc, fallbackFid = null, fallbackAuthor = cleanAuthor)
+        val (totalPages, hasNextPage) = HtmlParseUtils.parsePagination(doc, safePage)
+        val parsedNextUrl = extractNextPageUrl(doc, safePage)
+        val siteNotice = if (threads.isEmpty()) {
+            val extracted = extractSiteNotice(doc)
+            if (extracted.startsWith("未检索到匹配帖子")) {
+                "未找到「$cleanAuthor」发布的帖子"
+            } else {
+                extracted
+            }
+        } else {
+            null
+        }
+        val parseDurationMs = SystemClock.elapsedRealtime() - parseStartMs
+
+        return AuthorSearchResult(
+            author = cleanAuthor,
+            currentPage = safePage,
+            totalPages = totalPages,
+            hasNextPage = hasNextPage || !parsedNextUrl.isNullOrBlank(),
+            searchSessionId = extractedSid,
+            nextPageUrl = parsedNextUrl,
+            threads = threads,
+            siteNotice = siteNotice,
+            diagnostics = fetch.diagnostics.copy(parseDurationMs = parseDurationMs),
+        )
+    }
+
+    private fun locateAuthorSearchForm(doc: Document): Element? {
+        val forms = doc.select("form")
+        forms.firstOrNull { form ->
+            val text = form.text()
+            (text.contains("按用戶名搜索") || text.contains("按用户名搜索") || text.contains("搜索會員") || text.contains("搜索会员")) &&
+                form.selectFirst("input[name=pwuser]") != null
+        }?.let { return it }
+
+        return forms.firstOrNull { it.selectFirst("input[name=pwuser]") != null }
+    }
+
+    private fun extractNextPageUrl(doc: Document, currentPage: Int): String? {
+        val pagesContainer = doc.selectFirst("div.pages, td.pages, .pages") ?: return null
+        val targetNextPage = currentPage + 1
+        var byPageNum: String? = null
+        pagesContainer.select("a[href]").forEach { a ->
+            val href = a.attr("href").trim()
+            if (href.isBlank() || href.startsWith("javascript", ignoreCase = true)) return@forEach
+            val text = a.text().trim()
+            if (text.contains("下一頁") || text.contains("下一页") || text == ">" || text == "»") {
+                return href
+            }
+            val p = pageParamRegex.find(href)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (p == targetNextPage && byPageNum == null) {
+                byPageNum = href
+            }
+        }
+        return byPageNum
+    }
+
     private fun extractSearchSessionId(finalUrl: String, doc: Document): String? {
         sidRegex.find(finalUrl)?.groupValues?.getOrNull(1)?.let { return it }
         doc.select("div.pages a[href], td.pages a[href], a[href*=search.php]").forEach { a ->
@@ -133,7 +294,11 @@ class SearchParser(
         return null
     }
 
-    private fun parseSearchThreads(doc: Document, fid: Int): List<ThreadSummary> {
+    private fun parseSearchThreads(
+        doc: Document,
+        fallbackFid: Int?,
+        fallbackAuthor: String = "匿名",
+    ): List<ThreadSummary> {
         val rows = doc.select("tr.tr3.t_one, tr.tr3")
         val threads = mutableListOf<ThreadSummary>()
         val seenTids = HashSet<String>()
@@ -151,10 +316,12 @@ class SearchParser(
             val title = anchor.text().trim()
             if (title.isBlank()) continue
 
+            val parsedFid = extractRowFid(row, href) ?: fallbackFid ?: BoardType.LITERATURE.fid
+
             val cells = row.select("> td, > th")
             val author = cells.firstOrNull { cell ->
                 cell.selectFirst("a[href*=u.php], a[href*=profile.php], a.bl") != null
-            }?.text()?.trim()?.ifBlank { "匿名" } ?: "匿名"
+            }?.text()?.trim()?.ifBlank { fallbackAuthor } ?: fallbackAuthor
 
             val postDate = cells.map { it.text().trim() }
                 .firstOrNull { text -> Regex("""\d{4}-\d{2}-\d{2}""").containsMatchIn(text) }
@@ -169,7 +336,7 @@ class SearchParser(
                 threads.add(
                     ThreadSummary(
                         tid = tid,
-                        fid = fid,
+                        fid = parsedFid,
                         title = title,
                         relativeUrl = href.trimStart('/'),
                         author = author,
@@ -180,6 +347,15 @@ class SearchParser(
             }
         }
         return threads
+    }
+
+    private fun extractRowFid(row: Element, threadHref: String): Int? {
+        row.select("a[href]").forEach { a ->
+            val h = a.attr("href")
+            fidParamRegex.find(h)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        }
+        htmDataFidRegex.find(threadHref)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        return null
     }
 
     /**

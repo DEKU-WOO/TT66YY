@@ -15,3 +15,18 @@ data class SearchResult(
     val siteNotice: String?,
     val diagnostics: NetworkDiagnostics,
 )
+
+/**
+ * 按会员名全站搜索结果（支持自动提取每条帖子的真实所属 fid 与无缝翻页）。
+ */
+data class AuthorSearchResult(
+    val author: String,
+    val currentPage: Int,
+    val totalPages: Int,
+    val hasNextPage: Boolean,
+    val searchSessionId: String?,
+    val nextPageUrl: String? = null,
+    val threads: List<ThreadSummary>,
+    val siteNotice: String?,
+    val diagnostics: NetworkDiagnostics,
+)

@@ -8,6 +8,7 @@ import com.tt66yy.reader.data.local.CachePolicyConfig
 import com.tt66yy.reader.data.local.ImageSaver
 import com.tt66yy.reader.data.local.SettingsPreferences
 import com.tt66yy.reader.data.local.WebDavConfig
+import com.tt66yy.reader.data.model.AuthorSearchResult
 import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardTodayCount
 import com.tt66yy.reader.data.model.BoardType
@@ -265,6 +266,18 @@ class T66yRepository(
         keyword = keyword,
         page = page,
         sid = sid,
+    )
+
+    suspend fun searchByAuthor(
+        author: String,
+        page: Int = 1,
+        sid: String? = null,
+        nextPageUrl: String? = null,
+    ): AuthorSearchResult = searchParser.searchByAuthor(
+        author = author,
+        page = page,
+        sid = sid,
+        nextPageUrl = nextPageUrl,
     )
 
     // ==================== 单图保存与 BT 一键取种 ====================

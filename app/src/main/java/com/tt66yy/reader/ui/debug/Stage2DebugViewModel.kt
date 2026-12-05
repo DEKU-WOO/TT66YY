@@ -92,6 +92,17 @@ data class Stage2DebugUiState(
     val isLoadingMoreAuthorPages: Boolean = false,
     val threadDetail: ThreadDetail? = null,
     val btDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
+    // 楼主发帖结果底部弹窗状态
+    val authorSheetAuthor: String? = null,
+    val authorThreads: List<ThreadSummary> = emptyList(),
+    val authorPreviews: Map<String, ThreadPreview> = emptyMap(),
+    val isAuthorSearching: Boolean = false,
+    val isAuthorLoadingMore: Boolean = false,
+    val authorSearchNotice: String? = null,
+    val authorSearchPage: Int = 1,
+    val authorSearchSid: String? = null,
+    val authorSearchNextUrl: String? = null,
+    val authorSearchHasMore: Boolean = false,
     // 设置弹窗状态
     val settingsSheet: SettingsSheetUiState = SettingsSheetUiState(),
     // 轻量提示消息
@@ -109,6 +120,8 @@ class Stage2DebugViewModel(
     private var boardLoadJob: Job? = null
     private var detailLoadJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var authorSearchJob: Job? = null
+    private var authorPreviewObserveJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -415,6 +428,7 @@ class Stage2DebugViewModel(
     fun closeThreadDetail() {
         detailLoadJob?.cancel()
         loadMoreJob?.cancel()
+        closeAuthorThreadsSheet()
         _uiState.update {
             it.copy(
                 activeDetailThread = null,
@@ -423,6 +437,137 @@ class Stage2DebugViewModel(
                 threadDetail = null,
                 btDownloadStages = emptyMap(),
             )
+        }
+    }
+
+    // ==================== 楼主发帖结果底部弹窗 ====================
+
+    fun openAuthorThreadsSheet(author: String) {
+        val cleanAuthor = author.trim()
+        if (cleanAuthor.isBlank()) return
+        authorSearchJob?.cancel()
+        authorPreviewObserveJob?.cancel()
+
+        _uiState.update {
+            it.copy(
+                authorSheetAuthor = cleanAuthor,
+                authorThreads = emptyList(),
+                authorPreviews = emptyMap(),
+                isAuthorSearching = true,
+                isAuthorLoadingMore = false,
+                authorSearchNotice = null,
+                authorSearchPage = 1,
+                authorSearchSid = null,
+                authorSearchNextUrl = null,
+                authorSearchHasMore = false,
+            )
+        }
+
+        authorSearchJob = viewModelScope.launch {
+            val result = repository.searchByAuthor(author = cleanAuthor, page = 1)
+            _uiState.update {
+                it.copy(
+                    isAuthorSearching = false,
+                    authorThreads = result.threads,
+                    authorSearchNotice = result.siteNotice,
+                    authorSearchPage = result.currentPage,
+                    authorSearchSid = result.searchSessionId,
+                    authorSearchNextUrl = result.nextPageUrl,
+                    authorSearchHasMore = result.hasNextPage,
+                )
+            }
+            observeAuthorPreviews(result.threads)
+        }
+    }
+
+    fun loadMoreAuthorThreads() {
+        val state = _uiState.value
+        val author = state.authorSheetAuthor ?: return
+        if (state.isAuthorSearching || state.isAuthorLoadingMore || !state.authorSearchHasMore) return
+
+        val nextPage = state.authorSearchPage + 1
+        authorSearchJob?.cancel()
+        authorSearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(isAuthorLoadingMore = true) }
+            val result = repository.searchByAuthor(
+                author = author,
+                page = nextPage,
+                sid = state.authorSearchSid,
+                nextPageUrl = state.authorSearchNextUrl,
+            )
+            val merged = (_uiState.value.authorThreads + result.threads).distinctBy { it.tid }
+            val addedCount = merged.size - _uiState.value.authorThreads.size
+            _uiState.update {
+                it.copy(
+                    isAuthorLoadingMore = false,
+                    authorThreads = merged,
+                    authorSearchNotice = result.siteNotice,
+                    authorSearchPage = result.currentPage,
+                    authorSearchSid = result.searchSessionId ?: it.authorSearchSid,
+                    authorSearchNextUrl = result.nextPageUrl,
+                    authorSearchHasMore = result.hasNextPage && addedCount > 0,
+                )
+            }
+            observeAuthorPreviews(merged)
+        }
+    }
+
+    fun closeAuthorThreadsSheet() {
+        authorSearchJob?.cancel()
+        authorPreviewObserveJob?.cancel()
+        _uiState.update {
+            it.copy(
+                authorSheetAuthor = null,
+                authorThreads = emptyList(),
+                authorPreviews = emptyMap(),
+                isAuthorSearching = false,
+                isAuthorLoadingMore = false,
+                authorSearchNotice = null,
+                authorSearchPage = 1,
+                authorSearchSid = null,
+                authorSearchNextUrl = null,
+                authorSearchHasMore = false,
+            )
+        }
+    }
+
+    /**
+     * 点击楼主弹窗内任意帖子：
+     * 1. 关闭弹窗并清空弹窗状态；
+     * 2. 自动对齐目标所属版块（9 大版块内则切至该版块，未收录版块回退至成人文學 fid=20）；
+     * 3. 若内存缓存无该版块列表，后台静默加载第 1 页确保返回时列表立即可见；
+     * 4. 直接打开目标帖子详情页（返回时统一停留在 targetBoard 列表中）。
+     */
+    fun openThreadFromAuthorSheet(thread: ThreadSummary) {
+        closeAuthorThreadsSheet()
+        val targetBoard = BoardType.findByFidOrNull(thread.fid) ?: BoardType.LITERATURE
+        val needSwitchBoard = _uiState.value.selectedBoard != targetBoard ||
+            _uiState.value.subMode != DebugSubMode.BOARD_LIST ||
+            _uiState.value.boardPageResult == null
+
+        if (needSwitchBoard) {
+            _uiState.update {
+                it.copy(
+                    selectedBoard = targetBoard,
+                    subMode = DebugSubMode.BOARD_LIST,
+                    searchKeyword = "",
+                    searchResult = null,
+                    isSearching = false,
+                )
+            }
+            loadBoardPage(board = targetBoard, page = 1, forceRefresh = false)
+        }
+        openThreadDetail(thread.copy(fid = targetBoard.fid))
+    }
+
+    private fun observeAuthorPreviews(threads: List<ThreadSummary>) {
+        authorPreviewObserveJob?.cancel()
+        val tids = threads.map { it.tid }
+        if (tids.isEmpty()) return
+        authorPreviewObserveJob = viewModelScope.launch {
+            repository.observePreviews(tids).collect { map ->
+                _uiState.update { it.copy(authorPreviews = map) }
+            }
         }
     }
 

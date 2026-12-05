@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -178,8 +179,31 @@ fun Stage2DebugScreen(
             onSaveGalleryImage = { imgUrl, title, idx ->
                 viewModel.saveGalleryImage(imgUrl, title, idx)
             },
+            onAuthorClick = viewModel::openAuthorThreadsSheet,
             onCopy = copyToClipboard,
         )
+
+        val sheetAuthor = uiState.authorSheetAuthor
+        if (!sheetAuthor.isNullOrBlank()) {
+            AuthorThreadsBottomSheet(
+                author = sheetAuthor,
+                threads = uiState.authorThreads,
+                previews = uiState.authorPreviews,
+                isSearching = uiState.isAuthorSearching,
+                isLoadingMore = uiState.isAuthorLoadingMore,
+                hasMore = uiState.authorSearchHasMore,
+                notice = uiState.authorSearchNotice,
+                onDismiss = viewModel::closeAuthorThreadsSheet,
+                onLoadMore = viewModel::loadMoreAuthorThreads,
+                onThreadClick = { clicked ->
+                    val targetBoard = BoardType.findByFidOrNull(clicked.fid) ?: BoardType.LITERATURE
+                    if (targetBoard != uiState.selectedBoard) {
+                        scope.launch { boardListStates[targetBoard]?.scrollToItem(0) }
+                    }
+                    viewModel.openThreadFromAuthorSheet(clicked)
+                },
+            )
+        }
         return
     }
 
@@ -555,7 +579,7 @@ private fun BoardSelectorRow(
                     .clickable { onSelectBoard(board) },
             ) {
                 Text(
-                    text = "${board.shortTitle}(${board.fid})",
+                    text = board.shortTitle,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (selected) {
@@ -804,12 +828,13 @@ private fun BottomPaginationAndSettingsBar(
 }
 
 @Composable
-private fun ThreadDebugCard(
+internal fun ThreadDebugCard(
     thread: ThreadSummary,
     detailMode: DetailMode,
     preview: ThreadPreview?,
     isInFlight: Boolean,
     showCacheBadge: Boolean,
+    boardTag: String? = null,
     onClick: () -> Unit,
 ) {
     Card(
@@ -837,8 +862,9 @@ private fun ThreadDebugCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val boardPrefix = if (!boardTag.isNullOrBlank()) "[$boardTag] · " else ""
                 Text(
-                    text = "${thread.author} · ${thread.postDate.ifBlank { "-" }} · 回复 ${thread.replyCount} · tid:${thread.tid}",
+                    text = "$boardPrefix${thread.author} · ${thread.postDate.ifBlank { "-" }} · 回复 ${thread.replyCount} · tid:${thread.tid}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1114,6 +1140,7 @@ private fun ThreadDetailDebugView(
     onLoadNextAuthorChunk: () -> Unit,
     onDownloadBt: (BtResourceItem) -> Unit,
     onSaveGalleryImage: (imageUrl: String, threadTitle: String, imageIndex: Int) -> Unit,
+    onAuthorClick: (String) -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
     val detailListState = rememberLazyListState()
@@ -1203,9 +1230,12 @@ private fun ThreadDetailDebugView(
                         if (detail.detailMode == DetailMode.TEXT_READER) 6.dp else 10.dp,
                     ),
                 ) {
-                    // 通用元信息卡片（保留全量调试头）
+                    // 通用元信息卡片（保留全量调试头；楼主名字扩大热区支持点击查发帖）
                     item {
-                        DetailMetaCard(detail = detail)
+                        DetailMetaCard(
+                            detail = detail,
+                            onAuthorClick = onAuthorClick,
+                        )
                     }
 
                     // BT 下载区卡片（模态三）
@@ -1359,7 +1389,10 @@ private fun ThreadDetailDebugView(
 }
 
 @Composable
-private fun DetailMetaCard(detail: ThreadDetail) {
+private fun DetailMetaCard(
+    detail: ThreadDetail,
+    onAuthorClick: (String) -> Unit,
+) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1374,11 +1407,37 @@ private fun DetailMetaCard(detail: ThreadDetail) {
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            Text(
-                text = "楼主: ${detail.author} | uid(authorid): ${detail.authorUid ?: "未提取"} | Posted: ${detail.postDate.ifBlank { "-" }}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 保持视觉位置与字号颜色完全不变，仅通过负边距抵消内边距扩大楼主名字触控热区
+                Box(
+                    modifier = Modifier
+                        .offset(x = (-6).dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = detail.author.isNotBlank()) {
+                            onAuthorClick(detail.author)
+                        }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "楼主: ${detail.author}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = " | uid(authorid): ${detail.authorUid ?: "未提取"} | Posted: ${detail.postDate.ifBlank { "-" }}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .offset(x = (-6).dp)
+                        .weight(1f),
+                )
+            }
             if (detail.detailMode == DetailMode.TEXT_READER) {
                 val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
                 val queueHint = if (detail.pendingFloorQueue.isNotEmpty()) {
