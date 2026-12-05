@@ -91,6 +91,7 @@ class AppContainer(context: Context) {
             appContext = appContext,
             previewCacheDao = database.previewCacheDao(),
             thumbnailDao = database.thumbnailDao(),
+            readerTextCacheDao = database.readerTextCacheDao(),
             thumbnailStore = thumbnailStore,
             settingsPreferences = settingsPreferences,
         )
@@ -164,6 +165,9 @@ class AppContainer(context: Context) {
             searchParser = searchParser,
             previewPrefetchManager = previewPrefetchManager,
             thumbnailStore = thumbnailStore,
+            historyDao = database.historyDao(),
+            readerTextCacheDao = database.readerTextCacheDao(),
+            json = json,
             authClient = authClient,
             webDavClient = webDavClient,
             btTorrentDownloader = btTorrentDownloader,

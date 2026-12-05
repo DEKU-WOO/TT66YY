@@ -40,7 +40,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -176,26 +175,19 @@ fun SettingsBottomSheet(
         }
     }
 
-    ModalBottomSheet(
+    FloatingModalBottomSheet(
         onDismissRequest = onDismiss,
+        maxSheetHeightDp = maxSheetHeightDp,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        overscrollBlocker = bottomOverscrollBlocker,
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = maxSheetHeightDp.coerceAtLeast(320.dp))
-                .nestedScroll(bottomOverscrollBlocker),
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(scrollState)
-                    .imePadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
             // ==================== 第一段：草榴登录信息 ====================
             SectionHeader(title = "1. 草榴登录信息（解锁真实单版块搜索）")
 
@@ -831,7 +823,6 @@ fun SettingsBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
-            }
         }
     }
 }

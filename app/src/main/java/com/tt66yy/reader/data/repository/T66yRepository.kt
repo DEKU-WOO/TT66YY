@@ -5,7 +5,12 @@ import com.tt66yy.reader.data.local.CacheCleanSummary
 import com.tt66yy.reader.data.local.CacheDashboardStats
 import com.tt66yy.reader.data.local.CacheMaintenanceManager
 import com.tt66yy.reader.data.local.CachePolicyConfig
+import com.tt66yy.reader.data.local.HistoryDao
+import com.tt66yy.reader.data.local.HistoryDateCount
+import com.tt66yy.reader.data.local.HistoryEntity
 import com.tt66yy.reader.data.local.ImageSaver
+import com.tt66yy.reader.data.local.ReaderTextCacheDao
+import com.tt66yy.reader.data.local.ReaderTextCacheEntity
 import com.tt66yy.reader.data.local.SettingsPreferences
 import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.local.WebDavConfig
@@ -14,13 +19,22 @@ import com.tt66yy.reader.data.model.BoardPageResult
 import com.tt66yy.reader.data.model.BoardTodayCount
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
+import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
+import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.SearchResult
 import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.tt66yy.reader.data.network.BtDownloadResult
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.BtTorrentDownloader
@@ -68,6 +82,9 @@ class T66yRepository(
     private val searchParser: SearchParser,
     private val previewPrefetchManager: PreviewPrefetchManager,
     val thumbnailStore: ThumbnailStore,
+    private val historyDao: HistoryDao,
+    private val readerTextCacheDao: ReaderTextCacheDao,
+    private val json: Json,
     private val authClient: T66yAuthClient,
     private val webDavClient: WebDavClient,
     private val btTorrentDownloader: BtTorrentDownloader,
@@ -343,6 +360,167 @@ class T66yRepository(
         return webDavClient.testConnection(config)
     }
 
+    // ==================== 浏览历史、阅读进度与近期长文缓存 ====================
+
+    fun observeHistory(fid: Int?, visitDate: String?): Flow<List<HistoryEntity>> =
+        historyDao.observeHistory(fid = fid, visitDate = visitDate)
+
+    fun observeAvailableHistoryDates(): Flow<List<HistoryDateCount>> =
+        historyDao.observeAvailableDates()
+
+    suspend fun getHistoryByTid(tid: String): HistoryEntity? = withContext(Dispatchers.IO) {
+        historyDao.getByTid(tid)
+    }
+
+    /**
+     * 写入或刷新浏览历史（严格保留该 tid 已有的阅读进度字段，绝不覆盖回 null）。
+     */
+    suspend fun recordBrowsingHistory(
+        thread: ThreadSummary,
+        preview: ThreadPreview? = null,
+    ) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val visitDate = formatVisitDate(now)
+        val existing = historyDao.getByTid(thread.tid)
+        val resolvedThumb = preview?.previewImages?.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: existing?.thumbnailUrl
+        val resolvedSummary = preview?.textSummary?.takeIf { it.isNotBlank() }
+            ?: existing?.summarySnippet
+        val resolvedUrl = thread.relativeUrl.takeIf { it.isNotBlank() }
+            ?: existing?.threadUrl
+            ?: "read.php?tid=${thread.tid}"
+
+        historyDao.upsert(
+            HistoryEntity(
+                tid = thread.tid,
+                fid = thread.fid,
+                title = thread.title.ifBlank { existing?.title ?: "未命名帖子" },
+                author = thread.author.ifBlank { existing?.author.orEmpty() },
+                threadUrl = resolvedUrl,
+                thumbnailUrl = resolvedThumb,
+                summarySnippet = resolvedSummary,
+                visitedAt = now,
+                visitDate = visitDate,
+                readProgressPercent = existing?.readProgressPercent,
+                savedChunkIndex = existing?.savedChunkIndex,
+                savedScrollOffset = existing?.savedScrollOffset,
+                savedLoadedPages = existing?.savedLoadedPages,
+            ),
+        )
+    }
+
+    /**
+     * 更新纯文阅读进度（仅成人文学区 fid=20 与技术讨论区 fid=7 写入）。
+     */
+    suspend fun updateTextReadingProgress(
+        tid: String,
+        fid: Int,
+        readProgressPercent: Int,
+        savedChunkIndex: Int,
+        savedScrollOffset: Int,
+        savedLoadedPages: Int,
+    ) = withContext(Dispatchers.IO) {
+        if (!isTextProgressTrackableBoard(fid)) return@withContext
+        historyDao.updateReadingProgress(
+            tid = tid,
+            readProgressPercent = readProgressPercent.coerceIn(0, 100),
+            savedChunkIndex = savedChunkIndex.coerceAtLeast(0),
+            savedScrollOffset = savedScrollOffset.coerceAtLeast(0),
+            savedLoadedPages = savedLoadedPages.coerceAtLeast(1),
+        )
+    }
+
+    suspend fun deleteHistoryItem(tid: String) = withContext(Dispatchers.IO) {
+        historyDao.deleteByTid(tid)
+    }
+
+    suspend fun clearAllHistory() = withContext(Dispatchers.IO) {
+        historyDao.clearAll()
+    }
+
+    /**
+     * 读取近期 30 篇长文正文缓存，命中时直接构造 0ms 秒开的 ThreadDetail。
+     */
+    suspend fun getCachedReaderTextDetail(thread: ThreadSummary): ThreadDetail? = withContext(Dispatchers.IO) {
+        if (!isTextProgressTrackableBoard(thread.fid)) return@withContext null
+        val cached = readerTextCacheDao.getByTid(thread.tid) ?: return@withContext null
+        val paragraphs = runCatching {
+            json.decodeFromString(stringListSerializer, cached.paragraphsJson)
+        }.getOrNull().orEmpty()
+        if (paragraphs.isEmpty()) return@withContext null
+
+        val stitched = paragraphs.joinToString("\n\n")
+        val loadedPages = cached.loadedPages.coerceAtLeast(1)
+        val hasMore = cached.hasMorePages
+        val estimatedTotalPages = if (hasMore) loadedPages + 1 else loadedPages
+
+        ThreadDetail(
+            tid = thread.tid,
+            fid = thread.fid,
+            detailMode = DetailMode.TEXT_READER,
+            title = thread.title,
+            author = cached.authorName.ifBlank { thread.author },
+            authorUid = cached.authorUid,
+            postDate = cached.postTime.ifBlank { thread.postDate },
+            images = emptyList(),
+            stitchedText = stitched,
+            paragraphs = paragraphs,
+            pendingFloorQueue = emptyList(),
+            loadedAuthorPages = loadedPages,
+            totalAuthorPages = estimatedTotalPages,
+            hasMoreAuthorPages = hasMore,
+            nextPageToLoad = loadedPages + 1,
+            usedFallbackAuthorFilter = false,
+            hasCheckedTruncateFallback = false,
+            fallbackReplyCount = thread.replyCount,
+            relativeUrl = thread.relativeUrl,
+            authorFloorCount = paragraphs.size.coerceAtLeast(1),
+            removedQuoteCount = cached.removedQuoteCount,
+            btResources = emptyList(),
+            diagnostics = NetworkDiagnostics(
+                requestUrl = "local://reader_text_cache/${thread.tid}",
+                finalUrl = "local://reader_text_cache/${thread.tid}",
+                httpStatusCode = 200,
+                detectedCharset = "UTF-8",
+                charsetSource = "本地长文缓存秒开",
+                fetchDurationMs = 0L,
+                parseDurationMs = 0L,
+                contentLengthBytes = cached.paragraphsJson.length,
+            ),
+        )
+    }
+
+    /**
+     * 缓存文学区/技术区正文数据并自动按 updatedAt 裁剪保留最近 30 篇。
+     */
+    suspend fun saveReaderTextCache(detail: ThreadDetail) = withContext(Dispatchers.IO) {
+        if (!isTextProgressTrackableBoard(detail.fid)) return@withContext
+        if (detail.paragraphs.isEmpty()) return@withContext
+
+        val serialized = runCatching {
+            json.encodeToString(stringListSerializer, detail.paragraphs)
+        }.getOrNull() ?: return@withContext
+
+        readerTextCacheDao.upsert(
+            ReaderTextCacheEntity(
+                tid = detail.tid,
+                paragraphsJson = serialized,
+                authorName = detail.author,
+                authorUid = detail.authorUid,
+                postTime = detail.postDate,
+                loadedPages = detail.loadedAuthorPages.coerceAtLeast(1),
+                hasMorePages = detail.hasMoreTextToReveal,
+                removedQuoteCount = detail.removedQuoteCount,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        readerTextCacheDao.trimToMaxRows(MAX_READER_TEXT_CACHE_ROWS)
+    }
+
+    private fun formatVisitDate(timestampMs: Long): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timestampMs))
+    }
+
     // ==================== 1GB 留新清旧缓存维护 ====================
 
     suspend fun collectCacheStats(incompleteCountInCurrentList: Int): CacheDashboardStats =
@@ -371,5 +549,10 @@ class T66yRepository(
     companion object {
         private const val BOARD_CACHE_TTL_MS = 5L * 60L * 1000L
         private const val FAILOVER_REFRESH_DEBOUNCE_MS = 5L * 60L * 1000L
+        private const val MAX_READER_TEXT_CACHE_ROWS = 30
+        private val stringListSerializer = ListSerializer(String.serializer())
+
+        fun isTextProgressTrackableBoard(fid: Int): Boolean =
+            fid == BoardType.LITERATURE.fid || fid == BoardType.TECH.fid
     }
 }

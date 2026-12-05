@@ -41,6 +41,7 @@ class CacheMaintenanceManager(
     private val appContext: Context,
     private val previewCacheDao: PreviewCacheDao,
     private val thumbnailDao: ThumbnailDao,
+    private val readerTextCacheDao: ReaderTextCacheDao,
     private val thumbnailStore: ThumbnailStore,
     private val settingsPreferences: SettingsPreferences,
 ) {
@@ -137,13 +138,15 @@ class CacheMaintenanceManager(
     }
 
     /**
-     * 清空全部缓存：Room 预览表 + Coil 3 内存与磁盘缓存。
+     * 清空全部缓存：Room 预览表 + 缩略图表 + 近期长文正文缓存 + Coil 3 内存与磁盘缓存。
+     * 严禁触碰 browsing_history 表及其中的阅读进度记录。
      */
     suspend fun clearAllCaches(): CacheCleanSummary = withContext(Dispatchers.IO) {
         val beforeFiles = listCacheDataFiles()
         val beforeImageBytes = beforeFiles.sumOf { it.length() }
         val removedDbRows = runCatching { previewCacheDao.clearAll() }.getOrDefault(0)
         runCatching { thumbnailDao.deleteAll() }
+        runCatching { readerTextCacheDao.clearAll() }
         thumbnailStore.clearMemoryCache()
 
         runCatching {

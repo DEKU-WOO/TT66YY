@@ -8,6 +8,8 @@ import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheDashboardStats
 import com.tt66yy.reader.data.local.CachePolicyConfig
+import com.tt66yy.reader.data.local.HistoryDateCount
+import com.tt66yy.reader.data.local.HistoryEntity
 import com.tt66yy.reader.data.local.LogDisplaySnapshot
 import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.local.WebDavConfig
@@ -27,10 +29,13 @@ import com.tt66yy.reader.data.network.NetworkClientFactory
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -102,8 +107,15 @@ data class Stage2DebugUiState(
     val activeDetailThread: ThreadSummary? = null,
     val isLoadingDetail: Boolean = false,
     val isLoadingMoreAuthorPages: Boolean = false,
+    val isRestoringReadingPosition: Boolean = false,
+    val activeTextReadingProgress: HistoryEntity? = null,
     val threadDetail: ThreadDetail? = null,
     val btDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
+    // 浏览历史弹窗状态（版块 + 日期双锚点可叠加筛选）
+    val historyItems: List<HistoryEntity> = emptyList(),
+    val availableHistoryDates: List<HistoryDateCount> = emptyList(),
+    val historyFilterFid: Int? = null,
+    val historyFilterDate: String? = null,
     // 楼主发帖结果底部弹窗状态
     val authorSheetAuthor: String? = null,
     val authorThreads: List<ThreadSummary> = emptyList(),
@@ -121,12 +133,16 @@ data class Stage2DebugUiState(
     val statusBanner: String? = null,
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class Stage2DebugViewModel(
     private val repository: T66yRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(Stage2DebugUiState())
     val uiState: StateFlow<Stage2DebugUiState> = _uiState.asStateFlow()
+
+    private val historyFilterFidFlow = MutableStateFlow<Int?>(null)
+    private val historyFilterDateFlow = MutableStateFlow<String?>(null)
 
     val thumbnailStore: ThumbnailStore
         get() = repository.thumbnailStore
@@ -189,6 +205,20 @@ class Stage2DebugViewModel(
                 _uiState.update { state ->
                     state.copy(settingsSheet = state.settingsSheet.copy(logSnapshot = snapshot))
                 }
+            }
+        }
+        viewModelScope.launch {
+            combine(historyFilterFidFlow, historyFilterDateFlow) { fid, date -> fid to date }
+                .flatMapLatest { (fid, date) ->
+                    repository.observeHistory(fid = fid, visitDate = date)
+                }
+                .collect { list ->
+                    _uiState.update { it.copy(historyItems = list) }
+                }
+        }
+        viewModelScope.launch {
+            repository.observeAvailableHistoryDates().collect { dates ->
+                _uiState.update { it.copy(availableHistoryDates = dates) }
             }
         }
         loadBoardPage(board = BoardType.LITERATURE, page = 1, forceRefresh = false)
@@ -425,28 +455,155 @@ class Stage2DebugViewModel(
         }
     }
 
+    // ==================== 浏览历史与阅读进度 ====================
+
+    fun setHistoryFilterFid(fid: Int?) {
+        historyFilterFidFlow.value = fid
+        _uiState.update { it.copy(historyFilterFid = fid) }
+    }
+
+    fun setHistoryFilterDate(date: String?) {
+        historyFilterDateFlow.value = date
+        _uiState.update { it.copy(historyFilterDate = date) }
+    }
+
+    fun resetHistoryFilters() {
+        historyFilterFidFlow.value = null
+        historyFilterDateFlow.value = null
+        _uiState.update { it.copy(historyFilterFid = null, historyFilterDate = null) }
+    }
+
+    fun deleteHistoryItem(tid: String) {
+        viewModelScope.launch {
+            repository.deleteHistoryItem(tid)
+        }
+    }
+
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            repository.clearAllHistory()
+            resetHistoryFilters()
+            _uiState.update { it.copy(statusBanner = "已清空全部浏览历史") }
+        }
+    }
+
+    fun openThreadFromHistory(item: HistoryEntity) {
+        val thread = ThreadSummary(
+            tid = item.tid,
+            fid = item.fid,
+            title = item.title,
+            relativeUrl = item.threadUrl,
+            author = item.author,
+            postDate = item.visitDate,
+            replyCount = 0,
+        )
+        openThreadDetail(thread = thread, forceReload = false)
+    }
+
+    fun saveTextReadingProgress(
+        tid: String,
+        fid: Int,
+        readProgressPercent: Int,
+        savedChunkIndex: Int,
+        savedScrollOffset: Int,
+        savedLoadedPages: Int,
+    ) {
+        if (!T66yRepository.isTextProgressTrackableBoard(fid)) return
+        viewModelScope.launch {
+            runCatching {
+                repository.updateTextReadingProgress(
+                    tid = tid,
+                    fid = fid,
+                    readProgressPercent = readProgressPercent,
+                    savedChunkIndex = savedChunkIndex,
+                    savedScrollOffset = savedScrollOffset,
+                    savedLoadedPages = savedLoadedPages,
+                )
+            }
+        }
+    }
+
     // ==================== 三模态详情页交互 ====================
 
-    fun openThreadDetail(thread: ThreadSummary) {
+    fun openThreadDetail(thread: ThreadSummary, forceReload: Boolean = false) {
         detailLoadJob?.cancel()
         loadMoreJob?.cancel()
+        val previewSnapshot = _uiState.value.previews[thread.tid] ?: _uiState.value.authorPreviews[thread.tid]
+        val isTextBoard = T66yRepository.isTextProgressTrackableBoard(thread.fid)
+
         detailLoadJob = viewModelScope.launch {
+            // 1. 读取已有进度，并写入/顶置浏览历史（严格保留已有进度字段不覆盖）
+            val savedHistory = if (isTextBoard) {
+                runCatching { repository.getHistoryByTid(thread.tid) }.getOrNull()
+            } else {
+                null
+            }
+            runCatching { repository.recordBrowsingHistory(thread, previewSnapshot) }
+
+            // 2. 文学区/技术区优先命中近期 30 篇正文缓存，0ms 秒开并精准恢复进度
+            if (isTextBoard && !forceReload) {
+                val cachedDetail = runCatching {
+                    repository.getCachedReaderTextDetail(thread)
+                }.getOrNull()
+                if (cachedDetail != null) {
+                    _uiState.update {
+                        it.copy(
+                            activeDetailThread = thread,
+                            isLoadingDetail = false,
+                            isLoadingMoreAuthorPages = false,
+                            isRestoringReadingPosition = false,
+                            activeTextReadingProgress = savedHistory,
+                            threadDetail = cachedDetail,
+                            btDownloadStages = emptyMap(),
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             _uiState.update {
                 it.copy(
                     activeDetailThread = thread,
                     isLoadingDetail = true,
                     isLoadingMoreAuthorPages = false,
+                    isRestoringReadingPosition = false,
+                    activeTextReadingProgress = savedHistory,
                     threadDetail = null,
                     btDownloadStages = emptyMap(),
                 )
             }
-            val detail = repository.fetchThreadDetail(thread)
+
+            var detail = repository.fetchThreadDetail(thread)
             _uiState.update {
                 it.copy(
                     isLoadingDetail = false,
                     threadDetail = detail,
                     statusBanner = detail.diagnostics.failoverNotice ?: it.statusBanner,
                 )
+            }
+
+            if (isTextBoard && detail.paragraphs.isNotEmpty()) {
+                runCatching { repository.saveReaderTextCache(detail) }
+
+                // 3. 未命中正文缓存但历史记录已加载多页时，按顺序补载至对应页数再精准定位
+                val targetPages = (savedHistory?.savedLoadedPages ?: 1).coerceAtMost(MAX_RESTORE_PRELOAD_PAGES)
+                if (!forceReload && targetPages > 1 && detail.loadedAuthorPages < targetPages && detail.hasMoreTextToReveal) {
+                    _uiState.update { it.copy(isRestoringReadingPosition = true) }
+                    var guard = 0
+                    while (detail.loadedAuthorPages < targetPages && detail.hasMoreTextToReveal && guard < MAX_RESTORE_PRELOAD_PAGES) {
+                        guard++
+                        val nextDetail = repository.loadNextAuthorChunk(detail)
+                        if (nextDetail.paragraphs.size == detail.paragraphs.size &&
+                            nextDetail.loadedAuthorPages == detail.loadedAuthorPages
+                        ) {
+                            break
+                        }
+                        detail = nextDetail
+                        _uiState.update { it.copy(threadDetail = detail) }
+                    }
+                    runCatching { repository.saveReaderTextCache(detail) }
+                    _uiState.update { it.copy(isRestoringReadingPosition = false) }
+                }
             }
         }
     }
@@ -465,6 +622,9 @@ class Stage2DebugViewModel(
                     threadDetail = updated,
                 )
             }
+            if (T66yRepository.isTextProgressTrackableBoard(updated.fid) && updated.paragraphs.isNotEmpty()) {
+                runCatching { repository.saveReaderTextCache(updated) }
+            }
         }
     }
 
@@ -477,6 +637,8 @@ class Stage2DebugViewModel(
                 activeDetailThread = null,
                 isLoadingDetail = false,
                 isLoadingMoreAuthorPages = false,
+                isRestoringReadingPosition = false,
+                activeTextReadingProgress = null,
                 threadDetail = null,
                 btDownloadStages = emptyMap(),
             )
@@ -976,5 +1138,9 @@ class Stage2DebugViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return Stage2DebugViewModel(repository) as T
         }
+    }
+
+    companion object {
+        private const val MAX_RESTORE_PRELOAD_PAGES = 15
     }
 }

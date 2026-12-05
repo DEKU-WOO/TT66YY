@@ -33,6 +33,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,10 +49,12 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -73,9 +77,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -96,6 +102,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -106,12 +113,15 @@ import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import com.tt66yy.reader.data.local.AppLogger
+import com.tt66yy.reader.data.local.HistoryEntity
 import com.tt66yy.reader.data.local.ThumbnailStore
 import com.tt66yy.reader.data.model.BoardType
 import com.tt66yy.reader.data.model.BtResourceItem
@@ -122,8 +132,11 @@ import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
+import com.tt66yy.reader.data.repository.T66yRepository
 import com.tt66yy.reader.ui.theme.ThemeMode
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -145,10 +158,11 @@ fun Stage2DebugScreen(
         BoardType.entries.associateWith { LazyListState() }
     }
 
-    // 测量顶部控制区域（版块标签行正上方）底边高度，用于设置底部弹窗红线精准限高
+    // 测量顶部控制区域（版块标签行正上方）底边高度，用于悬浮底部弹窗红线精准限高
     var topHeaderBottomPx by remember { mutableFloatStateOf(0f) }
     var showAddDomainDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
     var showWebViewLoginDialog by remember { mutableStateOf(false) }
 
     val copyToClipboard: (String, String) -> Unit = { label, text ->
@@ -175,12 +189,15 @@ fun Stage2DebugScreen(
             thread = uiState.activeDetailThread!!,
             isLoading = uiState.isLoadingDetail,
             isLoadingMoreAuthorPages = uiState.isLoadingMoreAuthorPages,
+            isRestoringReadingPosition = uiState.isRestoringReadingPosition,
+            savedReadingProgress = uiState.activeTextReadingProgress,
             detail = uiState.threadDetail,
             btDownloadStages = uiState.btDownloadStages,
             snackbarHostState = snackbarHostState,
             onBack = viewModel::closeThreadDetail,
-            onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!) },
+            onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!, forceReload = true) },
             onLoadNextAuthorChunk = viewModel::loadNextAuthorChunk,
+            onSaveReadingProgress = viewModel::saveTextReadingProgress,
             onDownloadBt = viewModel::downloadBtTorrent,
             onSaveGalleryImage = { imgUrl, title, idx ->
                 viewModel.saveGalleryImage(imgUrl, title, idx)
@@ -216,6 +233,72 @@ fun Stage2DebugScreen(
     }
 
     val currentListState = boardListStates.getValue(uiState.selectedBoard)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val pagerState = rememberPagerState(
+        initialPage = if (uiState.subMode == DebugSubMode.BOARD_SEARCH) 1 else 0,
+        pageCount = { 2 },
+    )
+
+    // 版内搜索页拦截系统侧滑返回，平滑平移回同版块列表页
+    BackHandler(enabled = pagerState.currentPage == 1) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        scope.launch { pagerState.animateScrollToPage(0) }
+    }
+
+    // 手势滑动或代码切换 pagerState 时双向同步 ViewModel.subMode；向列表页滑动时立即收起输入法防闪烁
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                val targetMode = if (page == 1) DebugSubMode.BOARD_SEARCH else DebugSubMode.BOARD_LIST
+                if (targetMode == DebugSubMode.BOARD_LIST) {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
+                if (uiState.subMode != targetMode) {
+                    viewModel.switchSubMode(targetMode)
+                }
+            }
+    }
+
+    // 监听 targetPage：只要开始向列表页滑回即刻收起键盘，避免平移过程中键盘闪烁卡顿
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.targetPage }
+            .distinctUntilChanged()
+            .collect { targetPage ->
+                if (targetPage == 0) {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
+            }
+    }
+
+    // 切换不同版块时立即归位到列表页（维持原有切版块重置搜索逻辑）
+    LaunchedEffect(uiState.selectedBoard) {
+        if (pagerState.currentPage != 0) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            pagerState.scrollToPage(0)
+        }
+    }
+
+    val activeSubMode = if (pagerState.currentPage == 1) DebugSubMode.BOARD_SEARCH else DebugSubMode.BOARD_LIST
+    val openSettingsAction: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        viewModel.refreshCacheDashboard()
+        viewModel.verifyLoginStatus()
+        viewModel.refreshLogSummary()
+        showSettingsSheet = true
+    }
+    val openHistoryAction: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        showHistorySheet = true
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -247,81 +330,95 @@ fun Stage2DebugScreen(
                 },
             )
 
-            // 2. 8 大版块横向切换条（切换版块自动重置目标版块滚动位置至顶部）
+            // 2. 9 大版块横向切换条（切换版块自动重置目标版块滚动位置至顶部）
             BoardSelectorRow(
                 selectedBoard = uiState.selectedBoard,
                 onSelectBoard = { targetBoard ->
                     if (targetBoard != uiState.selectedBoard) {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
                         scope.launch { boardListStates[targetBoard]?.scrollToItem(0) }
                         viewModel.selectBoard(targetBoard)
                     }
                 },
             )
 
-            // 3. 模式切换（列表 / 单版块搜索）
+            // 3. 模式切换（版块列表 ↔ 版内搜索，与 HorizontalPager 双向联动）
             SubModeBar(
                 selectedBoard = uiState.selectedBoard,
-                subMode = uiState.subMode,
-                onSwitchSubMode = viewModel::switchSubMode,
+                subMode = activeSubMode,
+                onSwitchSubMode = { mode ->
+                    val targetPage = if (mode == DebugSubMode.BOARD_SEARCH) 1 else 0
+                    if (targetPage == 0) {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                    }
+                    scope.launch { pagerState.animateScrollToPage(targetPage) }
+                },
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-            // 4. 内容区
-            when (uiState.subMode) {
-                DebugSubMode.BOARD_LIST -> BoardListDebugPane(
-                    uiState = uiState,
-                    listState = currentListState,
-                    thumbnailStore = viewModel.thumbnailStore,
-                    onViewportChanged = viewModel::onListViewportChanged,
-                    onRefresh = {
-                        viewModel.loadBoardPage(
-                            board = uiState.selectedBoard,
-                            page = uiState.boardPageResult?.currentPage ?: 1,
-                            forceRefresh = true,
-                        )
-                    },
-                    onPrevPage = {
-                        val current = uiState.boardPageResult?.currentPage ?: 1
-                        if (current > 1) {
+            // 4. 零重载平移容器：同版块内「版块列表 ↔ 版内搜索」常驻组合状态，切换不重载不丢滚动位置
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) { page ->
+                if (page == 0) {
+                    BoardListDebugPane(
+                        uiState = uiState,
+                        listState = currentListState,
+                        thumbnailStore = viewModel.thumbnailStore,
+                        onViewportChanged = viewModel::onListViewportChanged,
+                        onRefresh = {
+                            viewModel.loadBoardPage(
+                                board = uiState.selectedBoard,
+                                page = uiState.boardPageResult?.currentPage ?: 1,
+                                forceRefresh = true,
+                            )
+                        },
+                        onPrevPage = {
+                            val current = uiState.boardPageResult?.currentPage ?: 1
+                            if (current > 1) {
+                                scope.launch { currentListState.scrollToItem(0) }
+                                viewModel.loadBoardPage(uiState.selectedBoard, current - 1, forceRefresh = false)
+                            }
+                        },
+                        onNextPage = {
+                            val current = uiState.boardPageResult?.currentPage ?: 1
                             scope.launch { currentListState.scrollToItem(0) }
-                            viewModel.loadBoardPage(uiState.selectedBoard, current - 1, forceRefresh = false)
-                        }
-                    },
-                    onNextPage = {
-                        val current = uiState.boardPageResult?.currentPage ?: 1
-                        scope.launch { currentListState.scrollToItem(0) }
-                        viewModel.loadBoardPage(uiState.selectedBoard, current + 1, forceRefresh = false)
-                    },
-                    onOpenSettings = {
-                        viewModel.refreshCacheDashboard()
-                        viewModel.verifyLoginStatus()
-                        viewModel.refreshLogSummary()
-                        showSettingsSheet = true
-                    },
-                    onThreadClick = viewModel::openThreadDetail,
-                )
-
-                DebugSubMode.BOARD_SEARCH -> BoardSearchDebugPane(
-                    uiState = uiState,
-                    onKeywordChange = viewModel::updateSearchKeyword,
-                    onSearch = { viewModel.executeSearch(1) },
-                    onPrevPage = {
-                        val current = uiState.searchResult?.currentPage ?: 1
-                        if (current > 1) viewModel.executeSearch(current - 1)
-                    },
-                    onNextPage = {
-                        val current = uiState.searchResult?.currentPage ?: 1
-                        viewModel.executeSearch(current + 1)
-                    },
-                    onOpenSettings = {
-                        viewModel.refreshCacheDashboard()
-                        viewModel.verifyLoginStatus()
-                        viewModel.refreshLogSummary()
-                        showSettingsSheet = true
-                    },
-                    onThreadClick = viewModel::openThreadDetail,
-                )
+                            viewModel.loadBoardPage(uiState.selectedBoard, current + 1, forceRefresh = false)
+                        },
+                        onOpenHistory = openHistoryAction,
+                        onOpenSettings = openSettingsAction,
+                        onThreadClick = { thread -> viewModel.openThreadDetail(thread) },
+                    )
+                } else {
+                    BoardSearchDebugPane(
+                        uiState = uiState,
+                        isSettledOnSearchPage = pagerState.settledPage == 1,
+                        onKeywordChange = viewModel::updateSearchKeyword,
+                        onSearch = { viewModel.executeSearch(1) },
+                        onPrevPage = {
+                            val current = uiState.searchResult?.currentPage ?: 1
+                            if (current > 1) viewModel.executeSearch(current - 1)
+                        },
+                        onNextPage = {
+                            val current = uiState.searchResult?.currentPage ?: 1
+                            viewModel.executeSearch(current + 1)
+                        },
+                        onOpenHistory = openHistoryAction,
+                        onOpenSettings = openSettingsAction,
+                        onThreadClick = { thread ->
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            viewModel.openThreadDetail(thread)
+                        },
+                    )
+                }
             }
         }
     }
@@ -333,6 +430,32 @@ fun Stage2DebugScreen(
                 showAddDomainDialog = false
                 viewModel.addCustomDomain(raw)
             },
+        )
+    }
+
+    if (showHistorySheet) {
+        val screenHeightDp = configuration.screenHeightDp.dp
+        val lockedMaxSheetHeightDp = remember(showHistorySheet) {
+            val topHeaderBottomDp = with(density) { topHeaderBottomPx.toDp() }
+            (screenHeightDp - topHeaderBottomDp).coerceAtLeast(320.dp)
+        }
+
+        HistoryBottomSheet(
+            items = uiState.historyItems,
+            availableDates = uiState.availableHistoryDates,
+            selectedFid = uiState.historyFilterFid,
+            selectedDate = uiState.historyFilterDate,
+            maxSheetHeightDp = lockedMaxSheetHeightDp,
+            onSelectFid = viewModel::setHistoryFilterFid,
+            onSelectDate = viewModel::setHistoryFilterDate,
+            onResetFilters = viewModel::resetHistoryFilters,
+            onItemClick = { historyItem ->
+                showHistorySheet = false
+                viewModel.openThreadFromHistory(historyItem)
+            },
+            onDeleteItem = viewModel::deleteHistoryItem,
+            onClearAll = viewModel::clearAllHistory,
+            onDismiss = { showHistorySheet = false },
         )
     }
 
@@ -675,6 +798,7 @@ private fun BoardListDebugPane(
     onRefresh: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
 ) {
@@ -789,6 +913,7 @@ private fun BoardListDebugPane(
             nextEnabled = !uiState.isLoadingBoard && (pageResult?.hasNextPage == true),
             onPrevPage = onPrevPage,
             onNextPage = onNextPage,
+            onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings,
         )
     }
@@ -800,6 +925,7 @@ private fun BottomPaginationAndSettingsBar(
     nextEnabled: Boolean,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     Surface(
@@ -810,17 +936,17 @@ private fun BottomPaginationAndSettingsBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = onPrevPage,
                     enabled = prevEnabled,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Text("上一页", style = MaterialTheme.typography.labelMedium)
+                    Text("上一页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = onNextPage,
@@ -828,20 +954,31 @@ private fun BottomPaginationAndSettingsBar(
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Text("下一页", style = MaterialTheme.typography.labelMedium)
+                    Text("下一页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
             }
 
             Spacer(modifier = Modifier.weight(1f))
 
-            OutlinedButton(
-                onClick = onOpenSettings,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(34.dp),
-            ) {
-                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("设置", style = MaterialTheme.typography.labelMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onOpenHistory,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("历史", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("设置", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                }
             }
         }
     }
@@ -1028,10 +1165,12 @@ private fun LocalThumbnailSlot(
 @Composable
 private fun BoardSearchDebugPane(
     uiState: Stage2DebugUiState,
+    isSettledOnSearchPage: Boolean,
     onKeywordChange: (String) -> Unit,
     onSearch: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
 ) {
@@ -1039,12 +1178,14 @@ private fun BoardSearchDebugPane(
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    // 切入「版内搜索」模式时自动聚焦输入框并弹出输入法
-    LaunchedEffect(Unit) {
-        delay(80L)
-        runCatching {
-            searchFocusRequester.requestFocus()
-            keyboardController?.show()
+    // 仅在平移完全停稳在搜索页、且当前输入框为空并尚无搜索结果时才自动聚焦弹键盘
+    LaunchedEffect(isSettledOnSearchPage, uiState.selectedBoard) {
+        if (isSettledOnSearchPage && uiState.searchKeyword.isEmpty() && uiState.searchResult == null) {
+            delay(60L)
+            runCatching {
+                searchFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
         }
     }
 
@@ -1188,37 +1329,156 @@ private fun BoardSearchDebugPane(
             }
         }
 
-        // 与列表页 100% 统一复用的底栏（上一页 / 下一页 + 设置）
+        // 与列表页 100% 统一复用的底栏（上一页 / 下一页 / 历史 / 设置）
         BottomPaginationAndSettingsBar(
             prevEnabled = !uiState.isSearching && (result?.currentPage ?: 1) > 1,
             nextEnabled = !uiState.isSearching && (result?.hasNextPage == true),
             onPrevPage = onPrevPage,
             onNextPage = onNextPage,
+            onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings,
         )
     }
 }
 
+@OptIn(FlowPreview::class)
 @Composable
 private fun ThreadDetailDebugView(
     thread: ThreadSummary,
     isLoading: Boolean,
     isLoadingMoreAuthorPages: Boolean,
+    isRestoringReadingPosition: Boolean,
+    savedReadingProgress: HistoryEntity?,
     detail: ThreadDetail?,
     btDownloadStages: Map<String, BtDownloadStage>,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onReload: () -> Unit,
     onLoadNextAuthorChunk: () -> Unit,
+    onSaveReadingProgress: (tid: String, fid: Int, percent: Int, chunkIndex: Int, scrollOffset: Int, loadedPages: Int) -> Unit,
     onDownloadBt: (BtResourceItem) -> Unit,
     onSaveGalleryImage: (imageUrl: String, threadTitle: String, imageIndex: Int) -> Unit,
     onAuthorClick: (String) -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
     val detailListState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val latestHasMore by rememberUpdatedState(detail?.hasMoreTextToReveal == true)
     val latestLoadingMore by rememberUpdatedState(isLoadingMoreAuthorPages)
     val latestOnLoadNext by rememberUpdatedState(onLoadNextAuthorChunk)
+    val latestOnSaveProgress by rememberUpdatedState(onSaveReadingProgress)
+    val latestDetail by rememberUpdatedState(detail)
+
+    val isTextReader = detail?.detailMode == DetailMode.TEXT_READER
+    val isTrackableTextBoard = isTextReader && detail != null && T66yRepository.isTextProgressTrackableBoard(detail.fid)
+    val readerChunks = remember(detail?.paragraphs, isTextReader) {
+        if (isTextReader && detail != null) buildReaderChunks(detail.paragraphs) else emptyList()
+    }
+    val latestChunkCount by rememberUpdatedState(readerChunks.size)
+
+    // 每篇文学/技术帖进入时仅自动恢复一次位置；在恢复完成前禁止覆盖保存旧进度
+    var hasRestoredPosition by remember(thread.tid) { mutableStateOf(false) }
+    var restoredBannerPercent by remember(thread.tid) { mutableIntStateOf(0) }
+    var showRestoredBanner by remember(thread.tid) { mutableStateOf(false) }
+
+    val saveCurrentProgressNow: () -> Unit = {
+        val currentDetail = latestDetail
+        val chunkCount = latestChunkCount
+        if (hasRestoredPosition &&
+            currentDetail != null &&
+            currentDetail.detailMode == DetailMode.TEXT_READER &&
+            T66yRepository.isTextProgressTrackableBoard(currentDetail.fid) &&
+            chunkCount > 0
+        ) {
+            val snapshot = captureTextReadingSnapshot(
+                listState = detailListState,
+                headerItemCount = READER_HEADER_ITEM_COUNT,
+                chunkCount = chunkCount,
+            )
+            latestOnSaveProgress(
+                currentDetail.tid,
+                currentDetail.fid,
+                snapshot.percent,
+                snapshot.chunkIndex,
+                snapshot.scrollOffset,
+                currentDetail.loadedAuthorPages,
+            )
+        }
+    }
+
+    // 进入自动恢复与静默精准定位（仅文学区 fid=20 & 技术区 fid=7）
+    LaunchedEffect(detail?.tid, isTrackableTextBoard, isRestoringReadingPosition, readerChunks.size) {
+        if (!isTrackableTextBoard || detail == null || isRestoringReadingPosition || readerChunks.isEmpty() || hasRestoredPosition) {
+            return@LaunchedEffect
+        }
+        val progress = savedReadingProgress
+        val shouldRestore = progress != null &&
+            ((progress.readProgressPercent ?: 0) > 0 || (progress.savedChunkIndex ?: 0) > 0)
+        if (shouldRestore && progress != null) {
+            val maxValidIndex = READER_HEADER_ITEM_COUNT + readerChunks.size - 1
+            val savedIdx = progress.savedChunkIndex ?: 0
+            val savedOffset = progress.savedScrollOffset ?: 0
+            if (savedIdx in 0..maxValidIndex) {
+                detailListState.scrollToItem(savedIdx, savedOffset.coerceAtLeast(0))
+            } else {
+                val pct = (progress.readProgressPercent ?: 0).coerceIn(0, 100)
+                val fallbackIdx = (READER_HEADER_ITEM_COUNT + ((pct * (readerChunks.size - 1)) / 100))
+                    .coerceIn(READER_HEADER_ITEM_COUNT, maxValidIndex)
+                detailListState.scrollToItem(fallbackIdx, 0)
+            }
+            val displayPercent = (progress.readProgressPercent ?: captureTextReadingSnapshot(
+                listState = detailListState,
+                headerItemCount = READER_HEADER_ITEM_COUNT,
+                chunkCount = readerChunks.size,
+            ).percent).coerceIn(1, 100)
+            restoredBannerPercent = displayPercent
+            showRestoredBanner = true
+        }
+        hasRestoredPosition = true
+    }
+
+    // 底部恢复提示条 2.5 秒自动消失
+    LaunchedEffect(showRestoredBanner, restoredBannerPercent) {
+        if (showRestoredBanner) {
+            delay(2500L)
+            showRestoredBanner = false
+        }
+    }
+
+    // 纯文阅读器：800ms 防抖采集纯百分比进度并落盘，隔离滚动状态零重组
+    LaunchedEffect(detailListState, detail?.tid, isTrackableTextBoard, readerChunks.size, hasRestoredPosition) {
+        if (!isTrackableTextBoard || detail == null || readerChunks.isEmpty() || !hasRestoredPosition) {
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            captureTextReadingSnapshot(
+                listState = detailListState,
+                headerItemCount = READER_HEADER_ITEM_COUNT,
+                chunkCount = readerChunks.size,
+            )
+        }
+            .distinctUntilChanged()
+            .debounce(800L)
+            .collect { snap ->
+                val currentDetail = latestDetail ?: return@collect
+                latestOnSaveProgress(
+                    currentDetail.tid,
+                    currentDetail.fid,
+                    snap.percent,
+                    snap.chunkIndex,
+                    snap.scrollOffset,
+                    currentDetail.loadedAuthorPages,
+                )
+            }
+    }
+
+    // 退出详情页或切后台/划掉进程时立即强制保存一次进度
+    DisposableEffect(thread.tid) {
+        onDispose { saveCurrentProgressNow() }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        saveCurrentProgressNow()
+    }
 
     // 纯文阅读器：隔离滚动状态读取，仅在接近末尾时触发一次加载，滑动期间零额外重组
     LaunchedEffect(detailListState, detail?.tid, detail?.detailMode) {
@@ -1286,8 +1546,25 @@ private fun ThreadDetailDebugView(
                 }
             }
 
-            if (isLoading) {
+            if (isLoading || isRestoringReadingPosition) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            if (isRestoringReadingPosition) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "正在恢复上次阅读位置...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
             }
 
             if (detail == null && isLoading) {
@@ -1295,10 +1572,6 @@ private fun ThreadDetailDebugView(
                     CircularProgressIndicator()
                 }
             } else if (detail != null) {
-                val isTextReader = detail.detailMode == DetailMode.TEXT_READER
-                val readerChunks = remember(detail.paragraphs, isTextReader) {
-                    if (isTextReader) buildReaderChunks(detail.paragraphs) else emptyList()
-                }
                 val baseBodyStyle = MaterialTheme.typography.bodyLarge
                 val firstChunkTextStyle = remember(baseBodyStyle) {
                     baseBodyStyle.copy(
@@ -1317,18 +1590,23 @@ private fun ThreadDetailDebugView(
                     )
                 }
 
-                LazyColumn(
-                    state = detailListState,
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .navigationBarsPadding(),
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = if (isTextReader) {
-                        Arrangement.Top
-                    } else {
-                        Arrangement.spacedBy(10.dp)
-                    },
+                        .weight(1f)
+                        .fillMaxWidth(),
                 ) {
+                    LazyColumn(
+                        state = detailListState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding(),
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = if (isTextReader) {
+                            Arrangement.Top
+                        } else {
+                            Arrangement.spacedBy(10.dp)
+                        },
+                    ) {
                     // 通用元信息卡片（保留全量调试头；楼主名字扩大热区支持点击查发帖）
                     item(key = "detail_meta_card", contentType = "meta_card") {
                         Box(modifier = Modifier.padding(bottom = if (isTextReader) 6.dp else 0.dp)) {
@@ -1486,6 +1764,43 @@ private fun ThreadDetailDebugView(
                     // 底部可折叠原始诊断信息
                     item {
                         CollapsibleDiagnosticsCard(diagnostics = detail.diagnostics)
+                    }
+                }
+
+                    // 恢复到非顶部位置后的 2.5 秒自动消失极简胶囊提示条（仅纯百分比）
+                    if (showRestoredBanner && restoredBannerPercent > 0) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.92f),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = 16.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    showRestoredBanner = false
+                                    scope.launch { detailListState.scrollToItem(0, 0) }
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "已回到上次位置 (${restoredBannerPercent}%) · 回到顶部",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.VerticalAlignTop,
+                                    contentDescription = "回到顶部",
+                                    tint = MaterialTheme.colorScheme.inversePrimary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1820,6 +2135,41 @@ private fun AddCustomDomainDialog(
                 Text("取消")
             }
         },
+    )
+}
+
+private const val READER_HEADER_ITEM_COUNT = 2
+
+private data class TextReadingSnapshot(
+    val percent: Int,
+    val chunkIndex: Int,
+    val scrollOffset: Int,
+)
+
+private fun captureTextReadingSnapshot(
+    listState: LazyListState,
+    headerItemCount: Int,
+    chunkCount: Int,
+): TextReadingSnapshot {
+    val firstIdx = listState.firstVisibleItemIndex
+    val firstOffset = listState.firstVisibleItemScrollOffset
+    if (chunkCount <= 0) {
+        return TextReadingSnapshot(percent = 0, chunkIndex = firstIdx, scrollOffset = firstOffset)
+    }
+    val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+    val percent = when {
+        !listState.canScrollForward && lastVisibleIdx >= headerItemCount -> 100
+        firstIdx < headerItemCount -> 0
+        else -> {
+            val chunkOffset = (firstIdx - headerItemCount).coerceIn(0, chunkCount - 1)
+            val denom = (chunkCount - 1).coerceAtLeast(1)
+            ((chunkOffset * 100) / denom).coerceIn(1, 99)
+        }
+    }
+    return TextReadingSnapshot(
+        percent = percent,
+        chunkIndex = firstIdx,
+        scrollOffset = firstOffset,
     )
 }
 
