@@ -2,16 +2,13 @@ package com.tt66yy.reader.ui.debug
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,7 +19,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -32,8 +28,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -228,7 +222,7 @@ fun HistoryBottomSheet(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 左：版块筛选锚点按钮 + DropdownMenu（全部 + 9 大版块按 BoardType.entries 顺序）
+            // 左：版块筛选锚点按钮 + DreamyAnchorMenu（全部 + 9 大版块按 BoardType.entries 顺序）
             Box(modifier = Modifier.weight(1f)) {
                 val selectedBoard = selectedFid?.let { BoardType.findByFidOrNull(it) }
                 val boardLabel = selectedBoard?.shortTitle ?: "全部版块"
@@ -236,44 +230,26 @@ fun HistoryBottomSheet(
                     icon = Icons.Default.FilterList,
                     label = boardLabel,
                     isActive = selectedFid != null,
+                    expanded = boardMenuExpanded,
                     onClick = { boardMenuExpanded = true },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                DropdownMenu(
+                DreamyAnchorMenu(
                     expanded = boardMenuExpanded,
                     onDismissRequest = { boardMenuExpanded = false },
                 ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "全部",
-                                fontWeight = if (selectedFid == null) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selectedFid == null) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                            )
-                        },
+                    DreamyAnchorMenuItem(
+                        text = "全部",
+                        selected = selectedFid == null,
                         onClick = {
                             boardMenuExpanded = false
                             onSelectFid(null)
                         },
                     )
                     BoardType.entries.forEach { board ->
-                        val isSelected = selectedFid == board.fid
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = board.shortTitle,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
-                            },
+                        DreamyAnchorMenuItem(
+                            text = board.shortTitle,
+                            selected = selectedFid == board.fid,
                             onClick = {
                                 boardMenuExpanded = false
                                 onSelectFid(board.fid)
@@ -283,51 +259,34 @@ fun HistoryBottomSheet(
                 }
             }
 
-            // 右：日期筛选锚点按钮 + DropdownMenu（全部日期 + 动态有记录日期）
+            // 右：日期筛选锚点按钮 + DreamyAnchorMenu（全部日期 + 动态有记录日期）
             Box(modifier = Modifier.weight(1f)) {
                 val dateLabel = selectedDate?.let { formatDateButtonLabel(it) } ?: "全部日期"
                 FilterAnchorButton(
                     icon = Icons.Default.CalendarToday,
                     label = dateLabel,
                     isActive = selectedDate != null,
+                    expanded = dateMenuExpanded,
                     onClick = { dateMenuExpanded = true },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                DropdownMenu(
+                DreamyAnchorMenu(
                     expanded = dateMenuExpanded,
                     onDismissRequest = { dateMenuExpanded = false },
                 ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "全部日期",
-                                fontWeight = if (selectedDate == null) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selectedDate == null) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                            )
-                        },
+                    DreamyAnchorMenuItem(
+                        text = "全部日期",
+                        selected = selectedDate == null,
                         onClick = {
                             dateMenuExpanded = false
                             onSelectDate(null)
                         },
                     )
                     availableDates.forEach { entry ->
-                        val isSelected = selectedDate == entry.visitDate
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = formatDateMenuEntry(entry.visitDate, entry.count),
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
-                            },
+                        DreamyAnchorMenuItem(
+                            text = formatDateMenuLabel(entry.visitDate),
+                            trailingText = "${entry.count}条",
+                            selected = selectedDate == entry.visitDate,
                             onClick = {
                                 dateMenuExpanded = false
                                 onSelectDate(entry.visitDate)
@@ -364,79 +323,6 @@ fun HistoryBottomSheet(
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun FilterAnchorButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    isActive: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (isActive) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isActive) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-            },
-        ),
-        modifier = modifier
-            .height(38.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (isActive) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(15.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isActive) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Icon(
-                imageVector = Icons.Default.ArrowDropDown,
-                contentDescription = null,
-                tint = if (isActive) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(18.dp),
-            )
-        }
     }
 }
 
@@ -590,15 +476,15 @@ private fun formatVisitTimestamp(visitedAtMs: Long): String {
     }
 }
 
-private fun formatDateMenuEntry(visitDate: String, count: Int): String {
+private fun formatDateMenuLabel(visitDate: String): String {
     val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
     val yesterdayCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
     val yesterdayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(yesterdayCal.time)
     val shortMd = if (visitDate.length >= 10) visitDate.substring(5, 10) else visitDate
     return when (visitDate) {
-        todayStr -> "今天 ($shortMd) · ${count}条"
-        yesterdayStr -> "昨天 ($shortMd) · ${count}条"
-        else -> "$visitDate · ${count}条"
+        todayStr -> "今天 ($shortMd)"
+        yesterdayStr -> "昨天 ($shortMd)"
+        else -> visitDate
     }
 }
 

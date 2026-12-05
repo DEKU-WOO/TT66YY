@@ -1,9 +1,13 @@
 package com.tt66yy.reader.ui.debug
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -60,8 +64,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -82,6 +84,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -96,6 +99,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -241,11 +245,28 @@ fun Stage2DebugScreen(
         pageCount = { 2 },
     )
 
-    // 版内搜索页拦截系统侧滑返回，平滑平移回同版块列表页
+    // 版内搜索页拦截系统侧滑返回，平滑平移回同版块列表页（优先级高于根页面退出拦截）
     BackHandler(enabled = pagerState.currentPage == 1) {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         scope.launch { pagerState.animateScrollToPage(0) }
+    }
+
+    // 版块列表最顶层根状态：2 秒内二次返回退出 App，不干扰详情页/弹窗/搜索页返回逻辑
+    var lastBackPressAtMs by remember { mutableLongStateOf(0L) }
+    val isRootBoardListState = pagerState.currentPage == 0 &&
+        !showSettingsSheet &&
+        !showHistorySheet &&
+        !showAddDomainDialog &&
+        !showWebViewLoginDialog
+    BackHandler(enabled = isRootBoardListState) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBackPressAtMs <= 2000L) {
+            (context as? Activity)?.finish()
+        } else {
+            lastBackPressAtMs = now
+            Toast.makeText(context, "再按一次返回退出应用", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // 手势滑动或代码切换 pagerState 时双向同步 ViewModel.subMode；向列表页滑动时立即收起输入法防闪烁
@@ -565,17 +586,22 @@ private fun DomainControlHeader(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(modifier = Modifier.weight(1f)) {
+                val domainArrowRotation by animateFloatAsState(
+                    targetValue = if (domainMenuExpanded) 180f else 0f,
+                    label = "domainAnchorArrowRotation",
+                )
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(34.dp)
+                        .clip(CircleShape)
                         .clickable { domainMenuExpanded = true },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -583,6 +609,7 @@ private fun DomainControlHeader(
                             text = uiState.domainState.activeBaseUrl,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -590,46 +617,43 @@ private fun DomainControlHeader(
                         Icon(
                             imageVector = Icons.Default.ArrowDropDown,
                             contentDescription = "切换域名",
-                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = domainArrowRotation },
                         )
                     }
                 }
 
-                DropdownMenu(
+                DreamyAnchorMenu(
                     expanded = domainMenuExpanded,
                     onDismissRequest = { domainMenuExpanded = false },
                 ) {
                     uiState.domainState.allAvailableDomains.forEach { domain ->
                         val isPermanent = domain == DomainState.PERMANENT_BASE_URL
                         val tag = when {
-                            isPermanent -> " [永久主站]"
-                            domain in uiState.domainState.discoveredMirrors -> " [镜像]"
-                            else -> " [自定义]"
+                            isPermanent -> "永久主站"
+                            domain in uiState.domainState.discoveredMirrors -> "镜像"
+                            else -> "自定义"
                         }
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "$domain$tag",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = if (domain == uiState.domainState.activeBaseUrl) {
-                                        FontWeight.Bold
-                                    } else {
-                                        FontWeight.Normal
-                                    },
-                                )
-                            },
+                        DreamyAnchorMenuItem(
+                            text = domain,
+                            trailingText = tag,
+                            selected = domain == uiState.domainState.activeBaseUrl,
                             onClick = {
                                 domainMenuExpanded = false
                                 onSelectDomain(domain)
                             },
                         )
                     }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("手动输入备用域名…", style = MaterialTheme.typography.bodySmall) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 3.dp, horizontal = 4.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                    DreamyAnchorMenuItem(
+                        text = "手动输入备用域名…",
+                        selected = false,
+                        leadingIcon = Icons.Default.Add,
                         onClick = {
                             domainMenuExpanded = false
                             onOpenAddDomain()
