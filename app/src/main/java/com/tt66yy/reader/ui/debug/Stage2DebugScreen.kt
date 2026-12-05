@@ -156,10 +156,12 @@ fun Stage2DebugScreen(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
 
-    // 为 8 大版块各自持久化独立 LazyListState，点进帖子详情再返回时 100% 保持精确滚动位置
+    // 为 9 大版块各自持久化独立 LazyListState，点进帖子详情再返回时 100% 保持精确滚动位置
     val boardListStates = remember {
         BoardType.entries.associateWith { LazyListState() }
     }
+    // 顶部横向版块栏 LazyListState 提升至详情分支最外层，跨越详情页打开与返回全过程不归零
+    val boardRowListState = remember { LazyListState() }
 
     // 测量顶部控制区域（版块标签行正上方）底边高度，用于悬浮底部弹窗红线精准限高
     var topHeaderBottomPx by remember { mutableFloatStateOf(0f) }
@@ -221,7 +223,11 @@ fun Stage2DebugScreen(
                 onThreadClick = { clicked ->
                     val targetBoard = BoardType.findByFidOrNull(clicked.fid) ?: BoardType.LITERATURE
                     if (targetBoard != uiState.selectedBoard) {
-                        scope.launch { boardListStates[targetBoard]?.scrollToItem(0) }
+                        scope.launch {
+                            boardListStates[targetBoard]?.scrollToItem(0)
+                            val targetIdx = BoardType.entries.indexOf(targetBoard).coerceAtLeast(0)
+                            boardRowListState.scrollToItem(targetIdx)
+                        }
                     }
                     viewModel.openThreadFromAuthorSheet(clicked)
                 },
@@ -340,9 +346,10 @@ fun Stage2DebugScreen(
                 },
             )
 
-            // 2. 9 大版块横向切换条（切换版块自动重置目标版块滚动位置至顶部）
+            // 2. 9 大版块横向切换条（状态提升至最外层，详情返回严格保持原滚动偏移）
             BoardSelectorRow(
                 selectedBoard = uiState.selectedBoard,
+                listState = boardRowListState,
                 onSelectBoard = { targetBoard ->
                     if (targetBoard != uiState.selectedBoard) {
                         focusManager.clearFocus(force = true)
@@ -708,9 +715,11 @@ private fun DomainControlHeader(
 @Composable
 private fun BoardSelectorRow(
     selectedBoard: BoardType,
+    listState: LazyListState,
     onSelectBoard: (BoardType) -> Unit,
 ) {
     LazyRow(
+        state = listState,
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
