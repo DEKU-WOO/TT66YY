@@ -31,7 +31,7 @@ import java.util.Locale
 
 enum class DebugSubMode(val label: String) {
     BOARD_LIST("版块列表"),
-    BOARD_SEARCH("单版块搜索"),
+    BOARD_SEARCH("版内搜索"),
 }
 
 data class SettingsSheetUiState(
@@ -71,6 +71,9 @@ data class Stage2DebugUiState(
     val lastPingResult: DomainPingResult? = null,
     val isDiscoveringMirrors: Boolean = false,
     val lastMirrorResult: MirrorDiscoveryResult? = null,
+    /** 顶部抓镜像 / 测速 / 故障转移单行调试提示及其单调递增触发版本号（展示 10 秒后自动隐藏） */
+    val topNoticeText: String = "",
+    val topNoticeToken: Long = 0L,
     val selectedBoard: BoardType = BoardType.LITERATURE,
     val subMode: DebugSubMode = DebugSubMode.BOARD_LIST,
     // 列表模式状态
@@ -190,10 +193,17 @@ class Stage2DebugViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isPinging = true, statusBanner = null) }
             val result = repository.pingCurrentDomain()
+            val notice = if (result.reachable) {
+                "测速: HTTP ${result.httpStatusCode} · ${result.durationMs}ms · ${result.detectedCharset}"
+            } else {
+                "测速失败: ${result.errorMessage ?: "HTTP ${result.httpStatusCode}"}"
+            }
             _uiState.update {
                 it.copy(
                     isPinging = false,
                     lastPingResult = result,
+                    topNoticeText = notice,
+                    topNoticeToken = it.topNoticeToken + 1L,
                     statusBanner = if (result.reachable) {
                         "测速成功：HTTP ${result.httpStatusCode} / ${result.durationMs}ms / ${result.detectedCharset}"
                     } else {
@@ -209,8 +219,8 @@ class Stage2DebugViewModel(
             _uiState.update { it.copy(isDiscoveringMirrors = true, statusBanner = null) }
             val result = repository.discoverAndSaveMirrors()
             val msg = if (result.discoveredDomains.isNotEmpty()) {
-                result.hopSummary
-                    ?: "抓到 ${result.discoveredDomains.size} 个镜像"
+                val base = result.hopSummary ?: "抓到 ${result.discoveredDomains.size} 个镜像"
+                result.updatedHint?.let { "$base ($it)" } ?: base
             } else {
                 result.hopSummary
                     ?: "镜像抓取失败：${result.errorMessage ?: "未提取到有效域名"}"
@@ -219,6 +229,8 @@ class Stage2DebugViewModel(
                 it.copy(
                     isDiscoveringMirrors = false,
                     lastMirrorResult = result,
+                    topNoticeText = msg,
+                    topNoticeToken = it.topNoticeToken + 1L,
                     statusBanner = msg,
                 )
             }
@@ -289,12 +301,15 @@ class Stage2DebugViewModel(
                 forceRefresh = forceRefresh,
             )
             _uiState.update {
+                val failover = result.diagnostics.failoverNotice
                 it.copy(
                     isLoadingBoard = false,
                     isBoardFromMemoryCache = false,
                     boardPageResult = result,
                     previews = emptyMap(),
-                    statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
+                    topNoticeText = failover ?: it.topNoticeText,
+                    topNoticeToken = if (!failover.isNullOrBlank()) it.topNoticeToken + 1L else it.topNoticeToken,
+                    statusBanner = failover ?: it.statusBanner,
                 )
             }
             bindPreviewsAndPrefetch(board.fid, result.currentPage, result.threads)
@@ -342,10 +357,13 @@ class Stage2DebugViewModel(
                 sid = sid,
             )
             _uiState.update {
+                val failover = result.diagnostics.failoverNotice
                 it.copy(
                     isSearching = false,
                     searchResult = result,
-                    statusBanner = result.diagnostics.failoverNotice ?: it.statusBanner,
+                    topNoticeText = failover ?: it.topNoticeText,
+                    topNoticeToken = if (!failover.isNullOrBlank()) it.topNoticeToken + 1L else it.topNoticeToken,
+                    statusBanner = failover ?: it.statusBanner,
                 )
             }
         }

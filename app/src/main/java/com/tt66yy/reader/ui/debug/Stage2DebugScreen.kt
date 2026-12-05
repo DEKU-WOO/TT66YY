@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -81,13 +82,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -111,6 +116,7 @@ import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.ui.theme.ThemeMode
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -273,6 +279,11 @@ fun Stage2DebugScreen(
                     onNextPage = {
                         val current = uiState.searchResult?.currentPage ?: 1
                         viewModel.executeSearch(current + 1)
+                    },
+                    onOpenSettings = {
+                        viewModel.refreshCacheDashboard()
+                        viewModel.verifyLoginStatus()
+                        showSettingsSheet = true
                     },
                     onThreadClick = viewModel::openThreadDetail,
                 )
@@ -492,32 +503,20 @@ private fun DomainControlHeader(
             }
         }
 
-        // 测速或镜像抓取实时状态行
-        val ping = uiState.lastPingResult
-        val mirror = uiState.lastMirrorResult
-        if (ping != null || mirror != null) {
-            val statusText = buildString {
-                if (ping != null) {
-                    append(
-                        if (ping.reachable) {
-                            "测速: HTTP ${ping.httpStatusCode} · ${ping.durationMs}ms · ${ping.detectedCharset}"
-                        } else {
-                            "测速失败: ${ping.errorMessage ?: "HTTP ${ping.httpStatusCode}"}"
-                        },
-                    )
-                }
-                if (mirror != null) {
-                    if (isNotEmpty()) append(" | ")
-                    if (mirror.discoveredDomains.isNotEmpty()) {
-                        append(mirror.hopSummary ?: "镜像: ${mirror.discoveredDomains.size}个")
-                        mirror.updatedHint?.let { append(" ($it)") }
-                    } else {
-                        append(mirror.hopSummary ?: "镜像抓取失败: ${mirror.errorMessage}")
-                    }
-                }
+        // 测速 / 抓镜像 / 故障转移单行调试提示：仅在触发更新后显示 10 秒，随后自动隐藏归还空间
+        var showTopNotice by remember { mutableStateOf(false) }
+        LaunchedEffect(uiState.topNoticeText, uiState.topNoticeToken) {
+            if (uiState.topNoticeText.isNotBlank() && uiState.topNoticeToken > 0L) {
+                showTopNotice = true
+                delay(10_000L)
+                showTopNotice = false
+            } else {
+                showTopNotice = false
             }
+        }
+        if (showTopNotice && uiState.topNoticeText.isNotBlank()) {
             Text(
-                text = statusText,
+                text = uiState.topNoticeText,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 maxLines = 2,
@@ -741,47 +740,64 @@ private fun BoardListDebugPane(
             }
         }
 
-        // 底部分页与「设置」按钮栏（右下角「设置」与左下角「上一页」「下一页」完全一致的胶囊描边样式）
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 2.dp,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onPrevPage,
-                        enabled = !uiState.isLoadingBoard && (pageResult?.currentPage ?: 1) > 1,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text("上一页", style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = onNextPage,
-                        enabled = !uiState.isLoadingBoard && (pageResult?.hasNextPage == true),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text("下一页", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
+        BottomPaginationAndSettingsBar(
+            prevEnabled = !uiState.isLoadingBoard && (pageResult?.currentPage ?: 1) > 1,
+            nextEnabled = !uiState.isLoadingBoard && (pageResult?.hasNextPage == true),
+            onPrevPage = onPrevPage,
+            onNextPage = onNextPage,
+            onOpenSettings = onOpenSettings,
+        )
+    }
+}
 
+@Composable
+private fun BottomPaginationAndSettingsBar(
+    prevEnabled: Boolean,
+    nextEnabled: Boolean,
+    onPrevPage: () -> Unit,
+    onNextPage: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = onOpenSettings,
+                    onClick = onPrevPage,
+                    enabled = prevEnabled,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("设置", style = MaterialTheme.typography.labelMedium)
+                    Text("上一页", style = MaterialTheme.typography.labelMedium)
                 }
+                OutlinedButton(
+                    onClick = onNextPage,
+                    enabled = nextEnabled,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Text("下一页", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            OutlinedButton(
+                onClick = onOpenSettings,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("设置", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -918,128 +934,170 @@ private fun BoardSearchDebugPane(
     onSearch: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
 ) {
     val result = uiState.searchResult
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = "锁定单版块: ${uiState.selectedBoard.displayName} (fid=${uiState.selectedBoard.fid}) | 强制排序: orderway=postdate&asc=desc",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            )
+    // 切入「版内搜索」模式时自动聚焦输入框并弹出输入法
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching {
+            searchFocusRequester.requestFocus()
+            keyboardController?.show()
         }
+    }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
-                value = uiState.searchKeyword,
-                onValueChange = onKeywordChange,
-                placeholder = { Text("输入关键词（仅搜当前版块）", style = MaterialTheme.typography.bodySmall) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-                modifier = Modifier.weight(1f),
-            )
-            Button(
-                onClick = onSearch,
-                enabled = !uiState.isSearching && uiState.searchKeyword.isNotBlank(),
+            // 精简搜索条件提示条（单行不折行）
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("搜索")
-            }
-        }
-
-        if (uiState.isSearching) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-
-        if (result != null) {
-            val d = result.diagnostics
-            Text(
-                text = "结果 ${result.threads.size} 条 | 第 ${result.currentPage}/${result.totalPages} 页 | sid=${result.searchSessionId ?: "-"} | HTTP ${d.httpStatusCode} · ${d.fetchDurationMs}ms · ${d.detectedCharset}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (d.sentCookieNames.isNotEmpty()) {
                 Text(
-                    text = "Cookies: ${d.sentCookieNames.joinToString(", ")}",
+                    text = "${uiState.selectedBoard.shortTitle} (fid=${uiState.selectedBoard.fid}) | 排序: orderway=postdate&asc=desc",
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
 
-            if (!result.siteNotice.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "站点提示：${result.siteNotice}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            }
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            // 胶囊搜索框 + 右侧等高胶囊搜索按钮（统一 48.dp 高度与 CircleShape 全圆角）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(result.threads, key = { it.tid }) { thread ->
-                    ThreadDebugCard(
-                        thread = thread,
-                        detailMode = uiState.selectedBoard.detailMode,
-                        preview = null,
-                        isInFlight = false,
-                        showCacheBadge = false,
-                        onClick = { onThreadClick(thread) },
-                    )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (uiState.searchKeyword.isEmpty()) {
+                            Text(
+                                text = "输入关键词（仅搜当前版块）",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = uiState.searchKeyword,
+                            onValueChange = onKeywordChange,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    keyboardController?.hide()
+                                    onSearch()
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocusRequester),
+                        )
+                    }
                 }
-                item {
-                    CollapsibleDiagnosticsCard(diagnostics = result.diagnostics)
+
+                Button(
+                    onClick = {
+                        keyboardController?.hide()
+                        onSearch()
+                    },
+                    enabled = !uiState.isSearching && uiState.searchKeyword.isNotBlank(),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                    modifier = Modifier.height(48.dp),
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("搜索")
                 }
             }
 
-            if (result.threads.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onPrevPage,
-                        enabled = !uiState.isSearching && result.currentPage > 1,
+            if (uiState.isSearching) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            if (result != null) {
+                val d = result.diagnostics
+                Text(
+                    text = "结果 ${result.threads.size} 条 | 第 ${result.currentPage}/${result.totalPages} 页 | sid=${result.searchSessionId ?: "-"} | HTTP ${d.httpStatusCode} · ${d.fetchDurationMs}ms · ${d.detectedCharset}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (!result.siteNotice.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("上一页")
+                        Text(
+                            text = "站点提示：${result.siteNotice}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp),
+                        )
                     }
-                    OutlinedButton(
-                        onClick = onNextPage,
-                        enabled = !uiState.isSearching && result.hasNextPage,
-                    ) {
-                        Text("下一页")
+                }
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(result.threads, key = { it.tid }) { thread ->
+                        ThreadDebugCard(
+                            thread = thread,
+                            detailMode = uiState.selectedBoard.detailMode,
+                            preview = null,
+                            isInFlight = false,
+                            showCacheBadge = false,
+                            onClick = { onThreadClick(thread) },
+                        )
+                    }
+                    item {
+                        CollapsibleDiagnosticsCard(diagnostics = result.diagnostics)
                     }
                 }
             }
         }
+
+        // 与列表页 100% 统一复用的底栏（上一页 / 下一页 + 设置）
+        BottomPaginationAndSettingsBar(
+            prevEnabled = !uiState.isSearching && (result?.currentPage ?: 1) > 1,
+            nextEnabled = !uiState.isSearching && (result?.hasNextPage == true),
+            onPrevPage = onPrevPage,
+            onNextPage = onNextPage,
+            onOpenSettings = onOpenSettings,
+        )
     }
 }
 
