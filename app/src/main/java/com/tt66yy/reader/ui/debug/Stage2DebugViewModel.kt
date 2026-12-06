@@ -109,6 +109,7 @@ data class Stage2DebugUiState(
     val threadDetail: ThreadDetail? = null,
     val btDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
     // 浏览历史弹窗状态（版块 + 日期双锚点可叠加筛选）
+    val bookmarkedTids: Set<String> = emptySet(),
     val historyItems: List<HistoryEntity> = emptyList(),
     val availableHistoryDates: List<HistoryDateCount> = emptyList(),
     val historyFilterFid: Int? = null,
@@ -218,6 +219,11 @@ class Stage2DebugViewModel(
         viewModelScope.launch {
             repository.observeAvailableHistoryDates().collect { dates ->
                 _uiState.update { it.copy(availableHistoryDates = dates) }
+            }
+        }
+        viewModelScope.launch {
+            repository.observeBookmarkedTids().collect { tids ->
+                _uiState.update { it.copy(bookmarkedTids = tids) }
             }
         }
         viewModelScope.launch {

@@ -28,6 +28,21 @@ object HtmlParseUtils {
     /** 非法路径字符与控制字符 */
     private val unsafeFileNameCharsRegex = Regex("""[/\\:*?"<>|\r\n\t\u0000-\u001F]""")
 
+    /** 直接图片链接后缀匹配（忽略 query 与 fragment） */
+    private val directImageExtRegex = Regex("""\.(?:jpe?g|png|webp|gif)$""", RegexOption.IGNORE_CASE)
+
+    /** DMM / FANZA 预览小图特征：文件名以 -数字.ext 结尾且不带 jp- 前缀 */
+    private val dmmPreviewThumbRegex = Regex(
+        pattern = """(?<!jp)-(\d+)\.(jpg|jpeg|png|webp)(\?.*)?$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    /** 详情页高清图片解析结果（主显示图列表 + 可选回退原图映射） */
+    data class DetailImagesResult(
+        val images: List<String>,
+        val fallbackMap: Map<String, String>,
+    )
+
     /** 正文种子名常见中文标签前缀（如 【種子名稱】： / 种子名称:） */
     private val torrentLabelPrefixRegex = Regex(
         pattern = """^\s*(?:【\s*(?:種子名稱|种子名称)\s*】|(?:種子名稱|种子名称))\s*[:：]?\s*""",
@@ -128,6 +143,104 @@ object HtmlParseUtils {
             images.add(resolved)
         }
         return images.toList()
+    }
+
+    /**
+     * 专供帖子详情页使用的高清图片提取（三层机制）：
+     * 1. 提取 `<img>` 自身原始地址作为兜底 `imgUrl`；
+     * 2. 检查 `<img>` 或父级/祖先 `<a>` 上的灯箱原图属性与 `href`（先解码 viidii/redircdn/______）；
+     * 3. 对 DMM / FANZA 预览缩略图（`-N.jpg`）自动升清为 `jp-N.jpg`；
+     * 若主显示图经过升级且与原图不同，记录 `fallbackMap[primaryUrl] = imgUrl` 供 UI 加载失败自动回退。
+     */
+    fun extractDetailImages(container: Element?, baseUrl: String): DetailImagesResult {
+        if (container == null) return DetailImagesResult(emptyList(), emptyMap())
+        val images = LinkedHashSet<String>()
+        val fallbackMap = LinkedHashMap<String, String>()
+        val imgElements = container.select("img")
+
+        for (img in imgElements) {
+            val rawImg = listOf(
+                img.attr("ess-data"),
+                img.attr("data-original"),
+                img.attr("data-src"),
+                img.attr("data-lazy-src"),
+                img.attr("src"),
+            ).firstOrNull { it.isNotBlank() } ?: continue
+
+            val imgUrl = resolveUrl(rawImg, baseUrl) ?: continue
+            if (isIgnoredImageUrl(imgUrl)) continue
+
+            val linkedHdUrl = resolveLinkedHdImageUrl(img, baseUrl)
+            val candidateUrl = linkedHdUrl ?: imgUrl
+            val primaryUrl = upgradeDmmPreviewUrl(candidateUrl) ?: candidateUrl
+
+            images.add(primaryUrl)
+            if (primaryUrl != imgUrl && !fallbackMap.containsKey(primaryUrl)) {
+                fallbackMap[primaryUrl] = imgUrl
+            }
+        }
+        return DetailImagesResult(
+            images = images.toList(),
+            fallbackMap = fallbackMap,
+        )
+    }
+
+    /**
+     * 从 `<img>` 及其直接父元素或最近祖先 `<a>` 中提取指向高清原图的直接图片 URL。
+     */
+    private fun resolveLinkedHdImageUrl(img: Element, baseUrl: String): String? {
+        val anchor = img.parent()?.takeIf { it.tagName().equals("a", ignoreCase = true) }
+            ?: img.closest("a")
+
+        val rawCandidates = buildList {
+            add(img.attr("data-full"))
+            add(img.attr("data-large"))
+            add(img.attr("data-href"))
+            add(img.attr("data-original"))
+            if (anchor != null) {
+                add(anchor.attr("data-full"))
+                add(anchor.attr("data-large"))
+                add(anchor.attr("data-href"))
+                add(anchor.attr("data-original"))
+                add(anchor.attr("href"))
+            }
+        }
+
+        for (rawCandidate in rawCandidates) {
+            if (rawCandidate.isBlank()) continue
+            val unwrapped = unwrapRedirectUrl(rawCandidate)
+            val resolved = resolveUrl(unwrapped, baseUrl) ?: continue
+            if (isDirectImageUrl(resolved) && !isIgnoredImageUrl(resolved)) {
+                return resolved
+            }
+        }
+        return null
+    }
+
+    /**
+     * 判断 URL 路径部分（忽略 query 与 fragment）是否以常见图片扩展名结尾。
+     */
+    fun isDirectImageUrl(url: String): Boolean {
+        val pathOnly = url.substringBefore('#').substringBefore('?').trim()
+        if (pathOnly.isBlank()) return false
+        return directImageExtRegex.containsMatchIn(pathOnly)
+    }
+
+    /**
+     * 将 DMM / FANZA 预览小图（如 `rki00779-1.jpg`）自动升清为 `jp-1.jpg` 大图。
+     * 兼容 `awsimgsrc.dmm.co.jp`、`pics.dmm.co.jp` 及经 `i0~i3.wp.com` 代理的链接；
+     * 封面大图（如 `pl.jpg`）或已包含 `jp-` 的链接保持原样返回 null。
+     */
+    fun upgradeDmmPreviewUrl(url: String): String? {
+        if (!url.contains("dmm.co.jp/", ignoreCase = true)) return null
+        if (!dmmPreviewThumbRegex.containsMatchIn(url)) return null
+        val upgraded = dmmPreviewThumbRegex.replace(url) { match ->
+            val num = match.groupValues[1]
+            val ext = match.groupValues[2]
+            val query = match.groupValues[3]
+            "jp-$num.$ext$query"
+        }
+        return upgraded.takeIf { it != url }
     }
 
     /**

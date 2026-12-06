@@ -143,6 +143,7 @@ class ThreadDetailParser(
 
         val displayedParagraphs = mutableListOf<String>()
         val displayedImages = LinkedHashSet<String>()
+        val displayedFallbackMap = LinkedHashMap<String, String>()
         val pendingQueue = ArrayDeque<AuthorFloor>()
         var displayedChars = 0
         var displayedFloorCount = 0
@@ -151,6 +152,9 @@ class ThreadDetailParser(
             if (displayedFloorCount == 0 || displayedChars < CHUNK_TARGET_CHARS) {
                 displayedParagraphs.addAll(floor.paragraphs)
                 displayedImages.addAll(floor.images)
+                floor.imageFallbackMap.forEach { (primary, fallback) ->
+                    displayedFallbackMap.putIfAbsent(primary, fallback)
+                }
                 displayedChars += floor.charCount
                 displayedFloorCount++
             } else {
@@ -173,6 +177,7 @@ class ThreadDetailParser(
             authorUid = meta.authorUid,
             postDate = meta.postDate,
             images = displayedImages.toList(),
+            imageFallbackMap = displayedFallbackMap,
             stitchedText = displayedParagraphs.joinToString("\n\n"),
             paragraphs = displayedParagraphs,
             pendingFloorQueue = pendingQueue.toList(),
@@ -208,6 +213,7 @@ class ThreadDetailParser(
         val baseUrl = httpClient.activeBaseUrl
         val allParagraphs = detail.paragraphs.toMutableList()
         val allImages = LinkedHashSet(detail.images)
+        val allFallbackMap = LinkedHashMap(detail.imageFallbackMap)
         val queue = ArrayDeque(detail.pendingFloorQueue)
         val existingFingerprints = HashSet<String>().apply {
             detail.paragraphs.takeLast(20).forEach { add(it.take(80)) }
@@ -232,6 +238,9 @@ class ThreadDetailParser(
                 val floor = queue.removeFirst()
                 allParagraphs.addAll(floor.paragraphs)
                 allImages.addAll(floor.images)
+                floor.imageFallbackMap.forEach { (primary, fallback) ->
+                    allFallbackMap.putIfAbsent(primary, fallback)
+                }
                 floor.paragraphs.forEach { existingFingerprints.add(it.take(80)) }
                 addedChars += floor.charCount
                 floorCount++
@@ -361,6 +370,7 @@ class ThreadDetailParser(
         val parseDurationMs = SystemClock.elapsedRealtime() - parseStartMs
         return detail.copy(
             images = allImages.toList(),
+            imageFallbackMap = allFallbackMap,
             stitchedText = allParagraphs.joinToString("\n\n"),
             paragraphs = allParagraphs,
             pendingFloorQueue = queue.toList(),
@@ -385,7 +395,7 @@ class ThreadDetailParser(
         diagnostics: NetworkDiagnostics,
     ): ThreadDetail {
         val firstContent = selectFirstFloorContent(doc)
-        val images = HtmlParseUtils.extractContentImages(firstContent, baseUrl)
+        val detailImages = HtmlParseUtils.extractDetailImages(firstContent, baseUrl)
         val (paragraphs, removedQuotes) = HtmlParseUtils.extractCleanParagraphs(firstContent)
 
         return ThreadDetail(
@@ -396,7 +406,8 @@ class ThreadDetailParser(
             author = meta.author,
             authorUid = meta.authorUid,
             postDate = meta.postDate,
-            images = images,
+            images = detailImages.images,
+            imageFallbackMap = detailImages.fallbackMap,
             stitchedText = paragraphs.joinToString("\n\n"),
             paragraphs = paragraphs,
             loadedAuthorPages = 1,
@@ -421,7 +432,7 @@ class ThreadDetailParser(
         diagnostics: NetworkDiagnostics,
     ): ThreadDetail {
         val firstContent = selectFirstFloorContent(doc)
-        val images = HtmlParseUtils.extractContentImages(firstContent, baseUrl)
+        val detailImages = HtmlParseUtils.extractDetailImages(firstContent, baseUrl)
         val (paragraphs, removedQuotes) = HtmlParseUtils.extractCleanParagraphs(firstContent)
         val btResources = extractBtResources(firstContent, fallbackTitle = meta.title)
 
@@ -433,7 +444,8 @@ class ThreadDetailParser(
             author = meta.author,
             authorUid = meta.authorUid,
             postDate = meta.postDate,
-            images = images,
+            images = detailImages.images,
+            imageFallbackMap = detailImages.fallbackMap,
             stitchedText = paragraphs.joinToString("\n\n"),
             paragraphs = paragraphs,
             loadedAuthorPages = 1,
@@ -471,9 +483,15 @@ class ThreadDetailParser(
                 }
 
                 val (cleanParagraphs, quotes) = HtmlParseUtils.extractCleanParagraphs(content)
-                val floorImages = HtmlParseUtils.extractContentImages(content, baseUrl)
-                if (cleanParagraphs.isNotEmpty() || floorImages.isNotEmpty()) {
-                    floors.add(AuthorFloor(paragraphs = cleanParagraphs, images = floorImages))
+                val floorImages = HtmlParseUtils.extractDetailImages(content, baseUrl)
+                if (cleanParagraphs.isNotEmpty() || floorImages.images.isNotEmpty()) {
+                    floors.add(
+                        AuthorFloor(
+                            paragraphs = cleanParagraphs,
+                            images = floorImages.images,
+                            imageFallbackMap = floorImages.fallbackMap,
+                        ),
+                    )
                     removedQuotes += quotes
                 }
             }
@@ -483,9 +501,15 @@ class ThreadDetailParser(
         val contents = doc.select("div.tpc_content, div.tpc_cont, .tpc_cont, td.tpc_content")
         for (content in contents) {
             val (cleanParagraphs, quotes) = HtmlParseUtils.extractCleanParagraphs(content)
-            val floorImages = HtmlParseUtils.extractContentImages(content, baseUrl)
-            if (cleanParagraphs.isNotEmpty() || floorImages.isNotEmpty()) {
-                floors.add(AuthorFloor(paragraphs = cleanParagraphs, images = floorImages))
+            val floorImages = HtmlParseUtils.extractDetailImages(content, baseUrl)
+            if (cleanParagraphs.isNotEmpty() || floorImages.images.isNotEmpty()) {
+                floors.add(
+                    AuthorFloor(
+                        paragraphs = cleanParagraphs,
+                        images = floorImages.images,
+                        imageFallbackMap = floorImages.fallbackMap,
+                    ),
+                )
                 removedQuotes += quotes
             }
         }

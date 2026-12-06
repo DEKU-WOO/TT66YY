@@ -6,6 +6,7 @@ package com.tt66yy.reader.data.model
 data class AuthorFloor(
     val paragraphs: List<String>,
     val images: List<String>,
+    val imageFallbackMap: Map<String, String> = emptyMap(),
 ) {
     val charCount: Int
         get() = paragraphs.sumOf { it.length }
@@ -38,6 +39,8 @@ data class ThreadDetail(
     val postDate: String,
     /** 纯看图 / BT 预览图 / 文学技术贴穿插图片 */
     val images: List<String>,
+    /** 高清主图加载失败时的原缩略图回退映射（primaryUrl -> fallbackThumbUrl） */
+    val imageFallbackMap: Map<String, String> = emptyMap(),
     /** 文学/技术只看楼主无缝拼接后的纯文本，或看图区楼主简短说明 */
     val stitchedText: String,
     /** 规范化后的分段列表 */

@@ -38,6 +38,9 @@ interface HistoryDao {
     @Query("SELECT isBookmarked FROM browsing_history WHERE tid = :tid LIMIT 1")
     fun observeIsBookmarked(tid: String): Flow<Boolean?>
 
+    @Query("SELECT tid FROM browsing_history WHERE isBookmarked = 1")
+    fun observeBookmarkedTids(): Flow<List<String>>
+
     @Upsert
     suspend fun upsert(entity: HistoryEntity)
 

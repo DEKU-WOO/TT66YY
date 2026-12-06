@@ -928,6 +928,7 @@ private fun BoardListDebugPane(
                         hasRoomThumbnail = thread.tid in uiState.availableThumbnailTids,
                         isInFlight = thread.tid in uiState.inFlightPreviewTids,
                         showCacheBadge = true,
+                        isBookmarked = thread.tid in uiState.bookmarkedTids,
                         onClick = { onThreadClick(thread) },
                     )
                 }
@@ -1019,9 +1020,11 @@ internal fun ThreadDebugCard(
     hasRoomThumbnail: Boolean = false,
     isInFlight: Boolean,
     showCacheBadge: Boolean,
+    isBookmarked: Boolean = false,
     boardTag: String? = null,
     onClick: () -> Unit,
 ) {
+    val showBookmarkIcon = detailMode == DetailMode.TEXT_READER && isBookmarked
     Card(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
@@ -1034,13 +1037,30 @@ internal fun ThreadDebugCard(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = thread.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = thread.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (showBookmarkIcon) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bookmark,
+                        contentDescription = "已加书签",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(17.dp),
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1345,6 +1365,7 @@ private fun BoardSearchDebugPane(
                             preview = null,
                             isInFlight = false,
                             showCacheBadge = false,
+                            isBookmarked = thread.tid in uiState.bookmarkedTids,
                             onClick = { onThreadClick(thread) },
                         )
                     }
@@ -1817,9 +1838,10 @@ private fun ThreadDetailDebugView(
                             DebugImageCard(
                                 index = index + 1,
                                 imageUrl = imgUrl,
+                                fallbackUrl = detail.imageFallbackMap[imgUrl],
                                 showSaveButton = showSaveButton,
-                                onSaveClick = {
-                                    onSaveGalleryImage(imgUrl, detail.title.ifBlank { thread.title }, index + 1)
+                                onSaveClick = { activeUrl ->
+                                    onSaveGalleryImage(activeUrl, detail.title.ifBlank { thread.title }, index + 1)
                                 },
                             )
                         }
@@ -2025,10 +2047,13 @@ private fun BtResourceDebugCard(
 private fun DebugImageCard(
     index: Int,
     imageUrl: String,
+    fallbackUrl: String? = null,
     showSaveButton: Boolean,
-    onSaveClick: () -> Unit,
+    onSaveClick: (String) -> Unit,
 ) {
-    var loadStatus by remember(imageUrl) { mutableStateOf("加载中…") }
+    var useFallback by remember(imageUrl, fallbackUrl) { mutableStateOf(false) }
+    val activeUrl = if (useFallback && !fallbackUrl.isNullOrBlank()) fallbackUrl else imageUrl
+    var loadStatus by remember(activeUrl) { mutableStateOf("加载中…") }
 
     Card(
         shape = RoundedCornerShape(10.dp),
@@ -2037,15 +2062,31 @@ private fun DebugImageCard(
         Column(modifier = Modifier.fillMaxWidth()) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 AsyncImage(
-                    model = imageUrl,
+                    model = activeUrl,
                     contentDescription = "图片 $index",
                     contentScale = ContentScale.FillWidth,
                     onState = { state ->
-                        loadStatus = when (state) {
-                            is AsyncImagePainter.State.Success -> "加载成功"
-                            is AsyncImagePainter.State.Error -> "加载失败: ${state.result.throwable.message ?: "unknown"}"
-                            is AsyncImagePainter.State.Loading -> "加载中…"
-                            AsyncImagePainter.State.Empty -> "空"
+                        when (state) {
+                            is AsyncImagePainter.State.Success -> {
+                                loadStatus = if (useFallback) "加载成功 (已回退原图)" else "加载成功"
+                            }
+
+                            is AsyncImagePainter.State.Error -> {
+                                if (!useFallback && !fallbackUrl.isNullOrBlank()) {
+                                    useFallback = true
+                                    loadStatus = "高清图失败，回退原图中…"
+                                } else {
+                                    loadStatus = "加载失败: ${state.result.throwable.message ?: "unknown"}"
+                                }
+                            }
+
+                            is AsyncImagePainter.State.Loading -> {
+                                loadStatus = if (useFallback) "回退原图加载中…" else "加载中…"
+                            }
+
+                            AsyncImagePainter.State.Empty -> {
+                                loadStatus = "空"
+                            }
                         }
                     },
                     modifier = Modifier
@@ -2062,7 +2103,7 @@ private fun DebugImageCard(
                             .padding(8.dp)
                             .size(34.dp)
                             .clip(CircleShape)
-                            .clickable { onSaveClick() },
+                            .clickable { onSaveClick(activeUrl) },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -2089,7 +2130,7 @@ private fun DebugImageCard(
                     },
                 )
                 Text(
-                    text = imageUrl,
+                    text = activeUrl,
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

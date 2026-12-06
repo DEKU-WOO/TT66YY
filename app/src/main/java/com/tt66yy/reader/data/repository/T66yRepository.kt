@@ -403,6 +403,9 @@ class T66yRepository(
     fun observeIsBookmarked(tid: String): Flow<Boolean> =
         historyDao.observeIsBookmarked(tid).map { it == true }
 
+    fun observeBookmarkedTids(): Flow<Set<String>> =
+        historyDao.observeBookmarkedTids().map { it.toSet() }
+
     suspend fun getHistoryByTid(tid: String): HistoryEntity? = withContext(Dispatchers.IO) {
         historyDao.getByTid(tid)
     }
