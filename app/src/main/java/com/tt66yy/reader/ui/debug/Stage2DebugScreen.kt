@@ -44,6 +44,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -208,6 +210,7 @@ fun Stage2DebugScreen(
             },
             onAuthorClick = viewModel::openAuthorThreadsSheet,
             onCopy = copyToClipboard,
+            onShowToast = { msg, icon -> toastState.show(msg, icon) },
         )
 
         val sheetAuthor = uiState.authorSheetAuthor
@@ -1408,6 +1411,7 @@ private fun ThreadDetailDebugView(
     onSaveGalleryImage: (imageUrl: String, threadTitle: String, imageIndex: Int) -> Unit,
     onAuthorClick: (String) -> Unit,
     onCopy: (String, String) -> Unit,
+    onShowToast: (String, DreamyToastIcon) -> Unit,
 ) {
     val detailListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -1660,198 +1664,227 @@ private fun ThreadDetailDebugView(
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
-                    LazyColumn(
-                        state = detailListState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .navigationBarsPadding(),
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = if (isTextReader) {
-                            Arrangement.Top
-                        } else {
-                            Arrangement.spacedBy(10.dp)
-                        },
-                    ) {
-                    // 通用元信息卡片（保留全量调试头；楼主名字扩大热区支持点击查发帖）
-                    item(key = "detail_meta_card", contentType = "meta_card") {
-                        Box(modifier = Modifier.padding(bottom = if (isTextReader) 6.dp else 0.dp)) {
-                            DetailMetaCard(
-                                detail = detail,
-                                onAuthorClick = onAuthorClick,
-                            )
-                        }
-                    }
-
-                    // BT 下载区卡片（模态三）
-                    if (detail.detailMode == DetailMode.BT_DOWNLOAD) {
-                        item {
-                            Text(
-                                text = "BT 资源提取（共 ${detail.btResources.size} 条）",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        if (detail.btResources.isEmpty()) {
-                            item {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = "未在首楼提取到 rmdown 链接（可展开底部原始诊断排查）",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.padding(10.dp),
-                                    )
-                                }
-                            }
-                        } else {
-                            itemsIndexed(detail.btResources) { index, item ->
-                                BtResourceDebugCard(
-                                    index = index + 1,
-                                    item = item,
-                                    downloadStage = btDownloadStages[item.hash] ?: BtDownloadStage.IDLE,
-                                    onDownloadBt = { onDownloadBt(item) },
-                                    onCopy = onCopy,
-                                )
-                            }
-                        }
-                    }
-
-                    // 文学/技术只看楼主正文（模态二：超长单段安全切片 + LineBreak.Simple + 稳定 key/contentType 槽位复用）
-                    if (isTextReader && readerChunks.isNotEmpty()) {
-                        item(key = "reader_section_title", contentType = "section_title") {
-                            Text(
-                                text = "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(bottom = 6.dp),
-                            )
-                        }
-                        items(
-                            items = readerChunks,
-                            key = { it.id },
-                            contentType = { "reader_paragraph" },
-                        ) { chunk ->
-                            Text(
-                                text = chunk.text,
-                                style = if (chunk.isFirstChunkOfParagraph) {
-                                    firstChunkTextStyle
-                                } else {
-                                    continuationChunkTextStyle
-                                },
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = 4.dp,
-                                        end = 4.dp,
-                                        bottom = if (chunk.isLastChunkOfParagraph) 6.dp else 0.dp,
-                                    ),
-                            )
-                        }
-                        item {
-                            if (isLoadingMoreAuthorPages) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "正在自动加载下一批完整楼层…",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                            } else if (!detail.hasMoreTextToReveal) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 12.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = "— 已加载全部楼主楼层，下面没有了 —",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    TextButton(
-                                        onClick = onReload,
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "刷新检查连载新楼层",
-                                            style = MaterialTheme.typography.labelMedium,
+                    val detailLazyList: @Composable () -> Unit = {
+                        LazyColumn(
+                            state = detailListState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .navigationBarsPadding(),
+                            contentPadding = PaddingValues(12.dp),
+                            verticalArrangement = if (isTextReader) {
+                                Arrangement.Top
+                            } else {
+                                Arrangement.spacedBy(10.dp)
+                            },
+                        ) {
+                            // 通用元信息卡片（保留全量调试头；楼主名字扩大热区支持点击查发帖）
+                            item(key = "detail_meta_card", contentType = "meta_card") {
+                                DisableSelection {
+                                    Box(modifier = Modifier.padding(bottom = if (isTextReader) 6.dp else 0.dp)) {
+                                        DetailMetaCard(
+                                            detail = detail,
+                                            onAuthorClick = onAuthorClick,
                                         )
                                     }
                                 }
                             }
-                        }
-                    } else if (detail.stitchedText.isNotBlank()) {
-                        // 看图 / BT 楼主简短说明
-                        item {
-                            Text(
-                                text = "楼主文字说明",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    text = detail.stitchedText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(12.dp),
-                                )
+
+                            // BT 下载区卡片（模态三）
+                            if (detail.detailMode == DetailMode.BT_DOWNLOAD) {
+                                item {
+                                    Text(
+                                        text = "BT 资源提取（共 ${detail.btResources.size} 条）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                if (detail.btResources.isEmpty()) {
+                                    item {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = "未在首楼提取到 rmdown 链接（可展开底部原始诊断排查）",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.padding(10.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    itemsIndexed(detail.btResources) { index, item ->
+                                        BtResourceDebugCard(
+                                            index = index + 1,
+                                            item = item,
+                                            downloadStage = btDownloadStages[item.hash] ?: BtDownloadStage.IDLE,
+                                            onDownloadBt = { onDownloadBt(item) },
+                                            onCopy = onCopy,
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 文学/技术只看楼主正文（模态二：超长单段安全切片 + LineBreak.Simple + 稳定 key/contentType 槽位复用）
+                            if (isTextReader && readerChunks.isNotEmpty()) {
+                                item(key = "reader_section_title", contentType = "section_title") {
+                                    DisableSelection {
+                                        Text(
+                                            text = "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(bottom = 6.dp),
+                                        )
+                                    }
+                                }
+                                items(
+                                    items = readerChunks,
+                                    key = { it.id },
+                                    contentType = { "reader_paragraph" },
+                                ) { chunk ->
+                                    Text(
+                                        text = chunk.text,
+                                        style = if (chunk.isFirstChunkOfParagraph) {
+                                            firstChunkTextStyle
+                                        } else {
+                                            continuationChunkTextStyle
+                                        },
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(
+                                                start = 4.dp,
+                                                end = 4.dp,
+                                                bottom = if (chunk.isLastChunkOfParagraph) 6.dp else 0.dp,
+                                            ),
+                                    )
+                                }
+                                item {
+                                    DisableSelection {
+                                        if (isLoadingMoreAuthorPages) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = "正在自动加载下一批完整楼层…",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        } else if (!detail.hasMoreTextToReveal) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 12.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text(
+                                                    text = "— 已加载全部楼主楼层，下面没有了 —",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                TextButton(
+                                                    onClick = onReload,
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Refresh,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = "刷新检查连载新楼层",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (detail.stitchedText.isNotBlank()) {
+                                // 看图 / BT 楼主简短说明
+                                item {
+                                    Text(
+                                        text = "楼主文字说明",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = detail.stitchedText,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(12.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 图片列表（纯看图支持右下角单图下载；BT 与纯文不加下载按钮；全部取消点击复制原链）
+                            if (detail.images.isNotEmpty()) {
+                                item {
+                                    DisableSelection {
+                                        Text(
+                                            text = "正文图片（共 ${detail.images.size} 张）",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                                val showSaveButton = detail.detailMode == DetailMode.IMAGE_GALLERY
+                                itemsIndexed(detail.images) { index, imgUrl ->
+                                    DisableSelection {
+                                        DebugImageCard(
+                                            index = index + 1,
+                                            imageUrl = imgUrl,
+                                            fallbackUrl = detail.imageFallbackMap[imgUrl],
+                                            showSaveButton = showSaveButton,
+                                            onSaveClick = { activeUrl ->
+                                                onSaveGalleryImage(activeUrl, detail.title.ifBlank { thread.title }, index + 1)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 底部可折叠原始诊断信息
+                            item {
+                                DisableSelection {
+                                    CollapsibleDiagnosticsCard(diagnostics = detail.diagnostics)
+                                }
                             }
                         }
                     }
 
-                    // 图片列表（纯看图支持右下角单图下载；BT 与纯文不加下载按钮；全部取消点击复制原链）
-                    if (detail.images.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "正文图片（共 ${detail.images.size} 张）",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                    if (isTextReader) {
+                        ReaderSelectionToolbarHost(
+                            listState = detailListState,
+                            threadTid = detail.tid,
+                            onShowToast = onShowToast,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                detailLazyList()
+                            }
                         }
-                        val showSaveButton = detail.detailMode == DetailMode.IMAGE_GALLERY
-                        itemsIndexed(detail.images) { index, imgUrl ->
-                            DebugImageCard(
-                                index = index + 1,
-                                imageUrl = imgUrl,
-                                fallbackUrl = detail.imageFallbackMap[imgUrl],
-                                showSaveButton = showSaveButton,
-                                onSaveClick = { activeUrl ->
-                                    onSaveGalleryImage(activeUrl, detail.title.ifBlank { thread.title }, index + 1)
-                                },
-                            )
-                        }
+                    } else {
+                        detailLazyList()
                     }
-
-                    // 底部可折叠原始诊断信息
-                    item {
-                        CollapsibleDiagnosticsCard(diagnostics = detail.diagnostics)
-                    }
-                }
 
                     // 恢复到非顶部位置后的 2.5 秒自动消失极简胶囊提示条（仅纯百分比）
                     if (showRestoredBanner && restoredBannerPercent > 0) {
