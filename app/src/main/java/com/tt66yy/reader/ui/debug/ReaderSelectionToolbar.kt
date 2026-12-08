@@ -33,7 +33,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -66,7 +68,10 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private class ActiveReaderSelectionMenu(
@@ -134,13 +139,20 @@ internal fun ReaderSelectionToolbarHost(
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val originalClipboard = LocalClipboard.current
+    val coroutineScope = rememberCoroutineScope()
     val latestOnShowToast by rememberUpdatedState(onShowToast)
 
     val xiaoAiIconPx = remember(density) {
         with(density) { 18.dp.roundToPx() }.coerceAtLeast(54)
     }
-    val xiaoAiIcon: ImageBitmap? = remember(context, xiaoAiIconPx) {
-        XiaoAiTextHelper.loadXiaoAiIconBitmap(context, xiaoAiIconPx)
+    val xiaoAiIcon: ImageBitmap? by produceState<ImageBitmap?>(
+        initialValue = null,
+        context,
+        xiaoAiIconPx,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            XiaoAiTextHelper.loadXiaoAiIconBitmap(context, xiaoAiIconPx)
+        }
     }
 
     var hostCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -181,15 +193,17 @@ internal fun ReaderSelectionToolbarHost(
         }
     }
 
-    val interceptingClipboard = remember(context, originalClipboard) {
+    val interceptingClipboard = remember(context, originalClipboard, coroutineScope) {
         ReaderInterceptingClipboard(
             context = context,
             delegate = originalClipboard,
             interceptState = interceptState,
             onXiaoAiTextCaptured = { selectedText ->
-                val launched = XiaoAiTextHelper.launchXiaoAi(context, selectedText)
-                if (!launched) {
-                    latestOnShowToast("未找到问小爱组件", DreamyToastIcon.INFO)
+                coroutineScope.launch {
+                    val launched = XiaoAiTextHelper.launchXiaoAi(context, selectedText)
+                    if (!launched) {
+                        latestOnShowToast("未找到问小爱组件", DreamyToastIcon.INFO)
+                    }
                 }
             },
         )

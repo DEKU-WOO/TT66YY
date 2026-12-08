@@ -12,7 +12,13 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
         <package android:name="com.miui.voiceassist" />
+        <package android:name="com.xiaomi.aicr" />
+        <package android:name="com.miui.contentextension" />
     </queries>
 
     <application
