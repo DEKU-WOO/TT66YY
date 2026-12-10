@@ -117,6 +117,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
@@ -566,16 +567,20 @@ private fun DomainControlHeader(
 
             val buildInfoTextStyle = TextStyle(
                 fontSize = 8.sp,
-                lineHeight = 9.5.sp,
+                lineHeight = 8.sp,
                 fontFeatureSettings = "tnum",
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both,
+                ),
             )
             val buildInfoColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
+                verticalArrangement = Arrangement.spacedBy((-1).dp, Alignment.CenterVertically),
             ) {
                 Text(
                     text = BuildConfig.BUILD_VERSION_LABEL,
@@ -1975,62 +1980,62 @@ private fun DetailMetaCard(
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = detail.title,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // 保持视觉位置与字号颜色完全不变，仅通过负边距抵消内边距扩大楼主名字触控热区
-                Box(
-                    modifier = Modifier
-                        .offset(x = (-6).dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = detail.author.isNotBlank()) {
-                            onAuthorClick(detail.author)
-                        }
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(enabled = detail.author.isNotBlank()) {
+                                onAuthorClick(detail.author)
+                            }
+                            .padding(vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "楼主: ${detail.author}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(
-                        text = "楼主: ${detail.author}",
+                        text = " | uid: ${detail.authorUid ?: "未提取"} | Posted: ${detail.postDate.ifBlank { "-" }}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                 }
-                Text(
-                    text = " | uid(authorid): ${detail.authorUid ?: "未提取"} | Posted: ${detail.postDate.ifBlank { "-" }}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .offset(x = (-6).dp)
-                        .weight(1f),
-                )
-            }
-            if (detail.detailMode == DetailMode.TEXT_READER) {
-                val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
-                val queueHint = if (detail.pendingFloorQueue.isNotEmpty()) {
-                    "，队列待拼 ${detail.pendingFloorQueue.size} 楼"
+                if (detail.detailMode == DetailMode.TEXT_READER) {
+                    val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
+                    val queueHint = if (detail.pendingFloorQueue.isNotEmpty()) {
+                        "，队列待拼 ${detail.pendingFloorQueue.size} 楼"
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "通道: $modeTag | 已展示 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页$queueHint) | 剔除引用框: ${detail.removedQuoteCount} 次",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 } else {
-                    ""
+                    Text(
+                        text = "提取图片: ${detail.images.size} 张 | BT资源: ${detail.btResources.size} 条 | 剔除引用框: ${detail.removedQuoteCount} 次",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
-                Text(
-                    text = "通道: $modeTag | 已展示 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页$queueHint) | 剔除引用框: ${detail.removedQuoteCount} 次",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            } else {
-                Text(
-                    text = "提取图片: ${detail.images.size} 张 | BT资源: ${detail.btResources.size} 条 | 剔除引用框: ${detail.removedQuoteCount} 次",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
             }
         }
     }
