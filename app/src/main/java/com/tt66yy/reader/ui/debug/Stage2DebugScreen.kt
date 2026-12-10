@@ -69,6 +69,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -139,6 +140,7 @@ import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainState
 import com.tt66yy.reader.data.model.NetworkDiagnostics
+import com.tt66yy.reader.data.model.ReaderChunk
 import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
@@ -202,11 +204,12 @@ fun Stage2DebugScreen(
             isRestoringReadingPosition = uiState.isRestoringReadingPosition,
             savedReadingProgress = uiState.activeTextReadingProgress,
             detail = uiState.threadDetail,
+            readerChunks = uiState.readerChunks,
             btDownloadStages = uiState.btDownloadStages,
             onBack = viewModel::closeThreadDetail,
             onToggleBookmark = viewModel::toggleActiveDetailBookmark,
             onReload = { viewModel.openThreadDetail(uiState.activeDetailThread!!, forceReload = true) },
-            onLoadNextAuthorChunk = viewModel::loadNextAuthorChunk,
+            onLoadNextTextBatch = viewModel::loadNextTextBatch,
             onSaveReadingProgress = viewModel::saveTextReadingProgress,
             onDownloadBt = viewModel::downloadBtTorrent,
             onSaveGalleryImage = { imgUrl, title, idx ->
@@ -1442,11 +1445,12 @@ private fun ThreadDetailDebugView(
     isRestoringReadingPosition: Boolean,
     savedReadingProgress: HistoryEntity?,
     detail: ThreadDetail?,
+    readerChunks: List<ReaderChunk>,
     btDownloadStages: Map<String, BtDownloadStage>,
     onBack: () -> Unit,
     onToggleBookmark: () -> Unit,
     onReload: () -> Unit,
-    onLoadNextAuthorChunk: () -> Unit,
+    onLoadNextTextBatch: () -> Unit,
     onSaveReadingProgress: (tid: String, fid: Int, percent: Int, chunkIndex: Int, scrollOffset: Int, loadedPages: Int) -> Unit,
     onDownloadBt: (BtResourceItem) -> Unit,
     onSaveGalleryImage: (imageUrl: String, threadTitle: String, imageIndex: Int) -> Unit,
@@ -1456,17 +1460,11 @@ private fun ThreadDetailDebugView(
 ) {
     val detailListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val latestHasMore by rememberUpdatedState(detail?.hasMoreTextToReveal == true)
-    val latestLoadingMore by rememberUpdatedState(isLoadingMoreAuthorPages)
-    val latestOnLoadNext by rememberUpdatedState(onLoadNextAuthorChunk)
     val latestOnSaveProgress by rememberUpdatedState(onSaveReadingProgress)
     val latestDetail by rememberUpdatedState(detail)
 
     val isTextReader = detail?.detailMode == DetailMode.TEXT_READER
     val isTrackableTextBoard = isTextReader && detail != null && T66yRepository.isTextProgressTrackableBoard(detail.fid)
-    val readerChunks = remember(detail?.paragraphs, isTextReader) {
-        if (isTextReader && detail != null) buildReaderChunks(detail.paragraphs) else emptyList()
-    }
     val latestChunkCount by rememberUpdatedState(readerChunks.size)
 
     // 每篇文学/技术帖进入时仅自动恢复一次位置；在恢复完成前禁止覆盖保存旧进度
@@ -1571,22 +1569,6 @@ private fun ThreadDetailDebugView(
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         saveCurrentProgressNow()
-    }
-
-    // 纯文阅读器：隔离滚动状态读取，仅在接近末尾时触发一次加载，滑动期间零额外重组
-    LaunchedEffect(detailListState, detail?.tid, detail?.detailMode) {
-        if (detail?.detailMode != DetailMode.TEXT_READER) return@LaunchedEffect
-        snapshotFlow {
-            val total = detailListState.layoutInfo.totalItemsCount
-            val lastVisible = detailListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            total > 0 && lastVisible >= total - 4
-        }
-            .distinctUntilChanged()
-            .collect { nearEnd ->
-                if (nearEnd && latestHasMore && !latestLoadingMore) {
-                    latestOnLoadNext()
-                }
-            }
     }
 
     Scaffold(
@@ -1766,12 +1748,17 @@ private fun ThreadDetailDebugView(
                                 }
                             }
 
-                            // 文学/技术只看楼主正文（模态二：超长单段安全切片 + LineBreak.Simple + 稳定 key/contentType 槽位复用）
+                            // 文学/技术只看楼主正文（模态二：后台预计算安全切片 + LineBreak.Simple + 稳定 key/contentType 槽位复用）
                             if (isTextReader && readerChunks.isNotEmpty()) {
                                 item(key = "reader_section_title", contentType = "section_title") {
                                     DisableSelection {
+                                        val pendingSuffix = if (detail.pendingFloorCount > 0) {
+                                            " · 本页余 ${detail.pendingFloorCount} 楼"
+                                        } else {
+                                            ""
+                                        }
                                         Text(
-                                            text = "只看楼主无缝拼接正文（${detail.authorFloorCount} 楼 · ${detail.paragraphs.size} 段 · 约 ${detail.stitchedText.length} 字）",
+                                            text = "只看楼主正文（已展示 ${detail.displayedFloorCount} 楼$pendingSuffix · ${detail.paragraphs.size} 段 · 约 ${detail.displayedCharCount} 字）",
                                             style = MaterialTheme.typography.titleSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.padding(bottom = 6.dp),
@@ -1800,25 +1787,63 @@ private fun ThreadDetailDebugView(
                                             ),
                                     )
                                 }
-                                item {
+                                item(key = "reader_footer", contentType = "reader_footer") {
                                     DisableSelection {
                                         if (isLoadingMoreAuthorPages) {
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(vertical = 10.dp),
+                                                    .padding(vertical = 12.dp),
                                                 horizontalArrangement = Arrangement.Center,
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                                 Spacer(modifier = Modifier.width(8.dp))
                                                 Text(
-                                                    text = "正在自动加载下一批完整楼层…",
+                                                    text = "正在加载下一页章节…",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.primary,
                                                 )
                                             }
-                                        } else if (!detail.hasMoreTextToReveal) {
+                                        } else if (detail.pendingFloorCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                FilledTonalButton(
+                                                    onClick = onLoadNextTextBatch,
+                                                    shape = CircleShape,
+                                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "继续阅读下一批（本地秒开 · 余 ${detail.pendingFloorCount} 楼）",
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                    )
+                                                }
+                                            }
+                                        } else if (detail.hasMoreAuthorPages) {
+                                            val nextPage = detail.nextPageToLoad.coerceAtLeast(1)
+                                            val displayTotalPages = maxOf(detail.totalAuthorPages, nextPage)
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = onLoadNextTextBatch,
+                                                    shape = CircleShape,
+                                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "加载下一页章节（第 $nextPage/$displayTotalPages 页）",
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                    )
+                                                }
+                                            }
+                                        } else {
                                             Column(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1827,7 +1852,7 @@ private fun ThreadDetailDebugView(
                                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
                                                 Text(
-                                                    text = "— 已加载全部楼主楼层，下面没有了 —",
+                                                    text = "— 全文已加载完毕 —",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     textAlign = TextAlign.Center,
@@ -2019,13 +2044,13 @@ private fun DetailMetaCard(
                 }
                 if (detail.detailMode == DetailMode.TEXT_READER) {
                     val modeTag = if (detail.usedFallbackAuthorFilter) "常规分页降级筛选" else "toread=2 通道"
-                    val queueHint = if (detail.pendingFloorQueue.isNotEmpty()) {
-                        "，队列待拼 ${detail.pendingFloorQueue.size} 楼"
+                    val queueHint = if (detail.pendingFloorCount > 0) {
+                        "，本页余 ${detail.pendingFloorCount} 楼"
                     } else {
                         ""
                     }
                     Text(
-                        text = "通道: $modeTag | 已展示 ${detail.authorFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页$queueHint) | 剔除引用框: ${detail.removedQuoteCount} 次",
+                        text = "通道: $modeTag | 已展示 ${detail.displayedFloorCount} 楼 (${detail.loadedAuthorPages}/${detail.totalAuthorPages} 页$queueHint) | 剔除引用框: ${detail.removedQuoteCount} 次",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -2379,78 +2404,4 @@ private fun captureTextReadingSnapshot(
         chunkIndex = firstIdx,
         scrollOffset = firstOffset,
     )
-}
-
-private data class ReaderParagraphChunk(
-    val id: String,
-    val text: String,
-    val isFirstChunkOfParagraph: Boolean,
-    val isLastChunkOfParagraph: Boolean,
-)
-
-private val SENTENCE_END_CHARS = setOf('。', '！', '？', '；', '”', '!', '?', ';')
-private const val MAX_PARAGRAPH_CHUNK_LEN = 450
-private const val MIN_PARAGRAPH_SPLIT_LEN = 320
-
-/**
- * 超长单段安全切片：
- * - 统一剥离段首半角/全角/不换行空格与制表符；
- * - 超过 450 字符的自然段按中文句末标点（`。！？；”`）就近拆分为 350~450 字符的连续子块；
- * - 仅首块带首行缩进（32.sp），后续子块无缩进且 0.dp 间距，消除单帧测量数千字文本导致的 120Hz 掉帧。
- */
-private fun buildReaderChunks(paragraphs: List<String>): List<ReaderParagraphChunk> {
-    if (paragraphs.isEmpty()) return emptyList()
-    val result = ArrayList<ReaderParagraphChunk>(paragraphs.size + 16)
-    paragraphs.forEachIndexed { pIdx, rawParagraph ->
-        val clean = rawParagraph.trimStart {
-            it.isWhitespace() || it == '\u3000' || it == '\u00A0'
-        }
-        if (clean.isEmpty()) return@forEachIndexed
-
-        if (clean.length <= MAX_PARAGRAPH_CHUNK_LEN) {
-            result.add(
-                ReaderParagraphChunk(
-                    id = "p_${pIdx}_0",
-                    text = clean,
-                    isFirstChunkOfParagraph = true,
-                    isLastChunkOfParagraph = true,
-                ),
-            )
-            return@forEachIndexed
-        }
-
-        var start = 0
-        var subIdx = 0
-        val totalLen = clean.length
-        while (start < totalLen) {
-            val remaining = totalLen - start
-            val end = if (remaining <= MAX_PARAGRAPH_CHUNK_LEN) {
-                totalLen
-            } else {
-                val maxEnd = (start + MAX_PARAGRAPH_CHUNK_LEN).coerceAtMost(totalLen)
-                val minEnd = (start + MIN_PARAGRAPH_SPLIT_LEN).coerceAtMost(maxEnd)
-                var splitPos = -1
-                for (i in (maxEnd - 1) downTo minEnd) {
-                    if (clean[i] in SENTENCE_END_CHARS) {
-                        splitPos = i + 1
-                        break
-                    }
-                }
-                if (splitPos > start) splitPos else maxEnd
-            }
-
-            val piece = clean.substring(start, end)
-            result.add(
-                ReaderParagraphChunk(
-                    id = "p_${pIdx}_$subIdx",
-                    text = piece,
-                    isFirstChunkOfParagraph = subIdx == 0,
-                    isLastChunkOfParagraph = end >= totalLen,
-                ),
-            )
-            start = end
-            subIdx++
-        }
-    }
-    return result
 }

@@ -107,6 +107,12 @@ class T66yRepository(
     private val lastSearchRequestAtMs = AtomicLong(0L)
     private val lastFailoverRefreshAttemptMs = AtomicLong(0L)
     private val boardPageCache = ConcurrentHashMap<String, CachedBoardPage>()
+    /** 近期纯文阅读会话内存缓存（保留页内 pendingAuthorFloors 惰性队列，最多 5 篇） */
+    private val textSessionLock = Any()
+    private val textSessionCache = object : LinkedHashMap<String, ThreadDetail>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ThreadDetail>?): Boolean =
+            size > MAX_TEXT_SESSION_CACHE_ENTRIES
+    }
 
     val domainState: StateFlow<DomainState> = domainManager.domainState
     val customUserAgent: StateFlow<String> = domainManager.customUserAgent
@@ -266,11 +272,11 @@ class T66yRepository(
         previewPrefetchManager.cancelPending()
     }
 
-    // ==================== 三模态详情与无缝切片 ====================
+    // ==================== 三模态详情与 10k 完整楼层分批续载 ====================
 
     suspend fun fetchThreadDetail(thread: ThreadSummary): ThreadDetail {
         val cachedUid = previewPrefetchManager.getCachedAuthorUid(thread.tid)
-        return threadDetailParser.fetchThreadDetail(
+        val detail = threadDetailParser.fetchThreadDetail(
             tid = thread.tid,
             fid = thread.fid,
             relativeUrl = thread.relativeUrl,
@@ -279,10 +285,47 @@ class T66yRepository(
             fallbackReplyCount = thread.replyCount,
             cachedAuthorUid = cachedUid,
         )
+        if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
+            putTextSessionCache(detail)
+        }
+        return detail
     }
 
-    suspend fun loadNextAuthorChunk(detail: ThreadDetail): ThreadDetail =
-        threadDetailParser.loadNextAuthorChunk(detail = detail)
+    suspend fun loadNextTextBatch(
+        detail: ThreadDetail,
+        maxNetworkPagesPerBatch: Int = ThreadDetailParser.DEFAULT_BATCH_PAGES,
+    ): ThreadDetail {
+        val updated = threadDetailParser.loadNextTextBatch(
+            detail = detail,
+            maxNetworkPagesPerBatch = maxNetworkPagesPerBatch,
+        )
+        if (updated.detailMode == DetailMode.TEXT_READER && updated.paragraphs.isNotEmpty()) {
+            putTextSessionCache(updated)
+        }
+        return updated
+    }
+
+    private fun putTextSessionCache(detail: ThreadDetail) {
+        synchronized(textSessionLock) {
+            textSessionCache[detail.tid] = detail
+        }
+    }
+
+    private fun getTextSessionCache(tid: String): ThreadDetail? = synchronized(textSessionLock) {
+        textSessionCache[tid]
+    }
+
+    private fun removeTextSessionCache(tid: String) {
+        synchronized(textSessionLock) {
+            textSessionCache.remove(tid)
+        }
+    }
+
+    private fun clearTextSessionCache() {
+        synchronized(textSessionLock) {
+            textSessionCache.clear()
+        }
+    }
 
     suspend fun searchInBoard(
         fid: Int,
@@ -517,9 +560,10 @@ class T66yRepository(
     }
 
     /**
-     * 删除单条历史记录，并同步清理该帖本地正文缓存。
+     * 删除单条历史记录，并同步清理该帖本地正文缓存与内存会话缓存。
      */
     suspend fun deleteHistoryByTid(tid: String) = withContext(Dispatchers.IO) {
+        removeTextSessionCache(tid)
         historyDao.deleteByTid(tid)
         readerTextCacheDao.deleteByTid(tid)
     }
@@ -532,55 +576,67 @@ class T66yRepository(
     }
 
     /**
-     * 读取近期 30 篇长文正文缓存，命中时直接构造 0ms 秒开的 ThreadDetail。
+     * 读取近期 30 篇长文正文缓存（优先命中进程内会话缓冲以保留页内待续队列），命中时直接 0ms 秒开。
      */
-    suspend fun getCachedReaderTextDetail(thread: ThreadSummary): ThreadDetail? = withContext(Dispatchers.IO) {
-        if (!isTextProgressTrackableBoard(thread.fid)) return@withContext null
-        val cached = readerTextCacheDao.getByTid(thread.tid) ?: return@withContext null
-        val paragraphs = runCatching {
-            json.decodeFromString(stringListSerializer, cached.paragraphsJson)
-        }.getOrNull().orEmpty()
-        if (paragraphs.isEmpty()) return@withContext null
+    suspend fun getCachedReaderTextDetail(thread: ThreadSummary): ThreadDetail? {
+        if (!isTextProgressTrackableBoard(thread.fid)) return null
+        getTextSessionCache(thread.tid)?.let { sessionDetail ->
+            if (sessionDetail.paragraphs.isNotEmpty()) {
+                return sessionDetail
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            val cached = readerTextCacheDao.getByTid(thread.tid) ?: return@withContext null
+            val paragraphs = runCatching {
+                json.decodeFromString(stringListSerializer, cached.paragraphsJson)
+            }.getOrNull().orEmpty()
+            if (paragraphs.isEmpty()) return@withContext null
 
-        val stitched = paragraphs.joinToString("\n\n")
-        val loadedPages = cached.loadedPages.coerceAtLeast(1)
-        val hasMore = cached.hasMorePages
-        val estimatedTotalPages = if (hasMore) loadedPages + 1 else loadedPages
+            val stitched = paragraphs.joinToString("\n\n")
+            val displayedChars = paragraphs.sumOf { it.length }
+            // 负数 loadedPages 标记该页尚有未展开的同页剩余楼层，续载时重拉该页并跳过已展示指纹
+            val hasUnfinishedCurrentPage = cached.loadedPages < 0
+            val loadedPages = kotlin.math.abs(cached.loadedPages).coerceAtLeast(1)
+            val hasMore = cached.hasMorePages || hasUnfinishedCurrentPage
+            val nextPageToLoad = if (hasUnfinishedCurrentPage) loadedPages else loadedPages + 1
+            val estimatedTotalPages = if (hasMore && !hasUnfinishedCurrentPage) loadedPages + 1 else loadedPages
 
-        ThreadDetail(
-            tid = thread.tid,
-            fid = thread.fid,
-            detailMode = DetailMode.TEXT_READER,
-            title = thread.title,
-            author = cached.authorName.ifBlank { thread.author },
-            authorUid = cached.authorUid,
-            postDate = cached.postTime.ifBlank { thread.postDate },
-            images = emptyList(),
-            stitchedText = stitched,
-            paragraphs = paragraphs,
-            pendingFloorQueue = emptyList(),
-            loadedAuthorPages = loadedPages,
-            totalAuthorPages = estimatedTotalPages,
-            hasMoreAuthorPages = hasMore,
-            nextPageToLoad = loadedPages + 1,
-            usedFallbackAuthorFilter = false,
-            hasCheckedTruncateFallback = false,
-            fallbackReplyCount = thread.replyCount,
-            relativeUrl = thread.relativeUrl,
-            authorFloorCount = paragraphs.size.coerceAtLeast(1),
-            removedQuoteCount = cached.removedQuoteCount,
-            btResources = emptyList(),
-            diagnostics = NetworkDiagnostics(
-                requestUrl = "local://reader_text_cache/${thread.tid}",
-                finalUrl = "local://reader_text_cache/${thread.tid}",
-                httpStatusCode = 200,
-                detectedCharset = "UTF-8",
-                charsetSource = "本地长文缓存秒开",
-                fetchDurationMs = 0L,
-                parseDurationMs = 0L,
-                contentLengthBytes = cached.paragraphsJson.length,
-            ),
-        )
+            ThreadDetail(
+                tid = thread.tid,
+                fid = thread.fid,
+                detailMode = DetailMode.TEXT_READER,
+                title = thread.title,
+                author = cached.authorName.ifBlank { thread.author },
+                authorUid = cached.authorUid,
+                postDate = cached.postTime.ifBlank { thread.postDate },
+                images = emptyList(),
+                stitchedText = stitched,
+                paragraphs = paragraphs,
+                displayedCharCount = displayedChars,
+                pendingAuthorFloors = emptyList(),
+                loadedAuthorPages = loadedPages,
+                totalAuthorPages = estimatedTotalPages,
+                hasMoreAuthorPages = hasMore,
+                nextPageToLoad = nextPageToLoad,
+                usedFallbackAuthorFilter = false,
+                hasCheckedTruncateFallback = false,
+                fallbackReplyCount = thread.replyCount,
+                relativeUrl = thread.relativeUrl,
+                displayedFloorCount = paragraphs.size.coerceAtLeast(1),
+                removedQuoteCount = cached.removedQuoteCount,
+                btResources = emptyList(),
+                diagnostics = NetworkDiagnostics(
+                    requestUrl = "local://reader_text_cache/${thread.tid}",
+                    finalUrl = "local://reader_text_cache/${thread.tid}",
+                    httpStatusCode = 200,
+                    detectedCharset = "UTF-8",
+                    charsetSource = "本地长文缓存秒开",
+                    fetchDurationMs = 0L,
+                    parseDurationMs = 0L,
+                    contentLengthBytes = cached.paragraphsJson.length,
+                ),
+            )
+        }
     }
 
     /**
@@ -594,6 +650,9 @@ class T66yRepository(
             json.encodeToString(stringListSerializer, detail.paragraphs)
         }.getOrNull() ?: return@withContext
 
+        val safeLoadedPages = detail.loadedAuthorPages.coerceAtLeast(1)
+        val encodedLoadedPages = if (detail.pendingFloorCount > 0) -safeLoadedPages else safeLoadedPages
+
         readerTextCacheDao.upsert(
             ReaderTextCacheEntity(
                 tid = detail.tid,
@@ -601,8 +660,8 @@ class T66yRepository(
                 authorName = detail.author,
                 authorUid = detail.authorUid,
                 postTime = detail.postDate,
-                loadedPages = detail.loadedAuthorPages.coerceAtLeast(1),
-                hasMorePages = detail.hasMoreTextToReveal,
+                loadedPages = encodedLoadedPages,
+                hasMorePages = detail.hasMoreContent,
                 removedQuoteCount = detail.removedQuoteCount,
                 updatedAt = System.currentTimeMillis(),
             ),
@@ -633,6 +692,7 @@ class T66yRepository(
     suspend fun clearAllCaches(): CacheCleanSummary {
         previewPrefetchManager.cancelPending()
         boardPageCache.clear()
+        clearTextSessionCache()
         return cacheMaintenanceManager.clearAllCaches()
     }
 
@@ -644,6 +704,7 @@ class T66yRepository(
         private const val FAILOVER_REFRESH_DEBOUNCE_MS = 5L * 60L * 1000L
         private const val SEARCH_MIN_INTERVAL_MS = 2100L
         private const val MAX_READER_TEXT_CACHE_ROWS = 30
+        private const val MAX_TEXT_SESSION_CACHE_ENTRIES = 5
         private val stringListSerializer = ListSerializer(String.serializer())
 
         fun isTextProgressTrackableBoard(fid: Int): Boolean =

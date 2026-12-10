@@ -1,7 +1,9 @@
 package com.tt66yy.reader.data.model
 
+import org.jsoup.nodes.Element
+
 /**
- * 单个完整楼主楼层（用于 >= 20,000 字完整楼层切片，绝不从单楼层中间硬截断）。
+ * 单个完整楼主楼层（用于 >= 10,000 字完整楼层封顶分批，绝不从单楼层中间硬截断）。
  */
 data class AuthorFloor(
     val paragraphs: List<String>,
@@ -11,6 +13,30 @@ data class AuthorFloor(
     val charCount: Int
         get() = paragraphs.sumOf { it.length }
 }
+
+/**
+ * 待续载的楼主楼层条目：
+ * - [Parsed]：已解析完成的完整楼层；
+ * - [LazyElement]：页内早停后保留的未解析正文节点，续载时再按需解析，避免首屏全量清洗上千楼层。
+ */
+sealed interface PendingAuthorFloor {
+    data class Parsed(val floor: AuthorFloor) : PendingAuthorFloor
+
+    class LazyElement(
+        val contentElement: Element,
+        val baseUrl: String,
+    ) : PendingAuthorFloor
+}
+
+/**
+ * 纯文阅读器不可变渲染子块（在 Dispatchers.Default 后台协程预计算，供 LazyColumn 零掉帧消费）。
+ */
+data class ReaderChunk(
+    val id: String,
+    val text: String,
+    val isFirstChunkOfParagraph: Boolean,
+    val isLastChunkOfParagraph: Boolean,
+)
 
 /**
  * BT 下载资源项（从一楼正文 HTML 与纯文本双通道提取）。
@@ -45,8 +71,10 @@ data class ThreadDetail(
     val stitchedText: String,
     /** 规范化后的分段列表 */
     val paragraphs: List<String>,
-    /** 本地内存待展示的完整楼主楼层队列（按 >= 20,000 字完整楼层切片） */
-    val pendingFloorQueue: List<AuthorFloor> = emptyList(),
+    /** 当前已展示正文字数（纯段落字数累计） */
+    val displayedCharCount: Int = paragraphs.sumOf { it.length },
+    /** 当前页内尚未展开的待续载楼主楼层队列（支持惰性 DOM 节点，0 网络延迟秒开） */
+    val pendingAuthorFloors: List<PendingAuthorFloor> = emptyList(),
     /** 只看楼主已拉取的页数 */
     val loadedAuthorPages: Int,
     /** 只看楼主总页数（估算或解析值） */
@@ -63,8 +91,8 @@ data class ThreadDetail(
     val fallbackReplyCount: Int = 0,
     /** 原始相对路径（供延迟降级常规分页使用） */
     val relativeUrl: String? = null,
-    /** 已成功展示的楼主楼层总数 */
-    val authorFloorCount: Int = 0,
+    /** 当前屏幕已展示的楼主楼层数 */
+    val displayedFloorCount: Int = 0,
     /** 强力去噪剔除的引用框总数 */
     val removedQuoteCount: Int,
     /** BT 下载区提取的资源列表 */
@@ -72,7 +100,11 @@ data class ThreadDetail(
     /** 诊断信息 */
     val diagnostics: NetworkDiagnostics,
 ) {
-    /** 是否仍有待展示的本地楼层队列或未拉取的后续楼主页 */
-    val hasMoreTextToReveal: Boolean
-        get() = pendingFloorQueue.isNotEmpty() || hasMoreAuthorPages
+    /** 当前已抓到页内、尚未展开的本地剩余楼层数 */
+    val pendingFloorCount: Int
+        get() = pendingAuthorFloors.size
+
+    /** 是否仍有待展开的本地剩余楼层或未拉取的后续楼主页 */
+    val hasMoreContent: Boolean
+        get() = pendingFloorCount > 0 || hasMoreAuthorPages
 }

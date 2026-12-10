@@ -20,12 +20,14 @@ import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
+import com.tt66yy.reader.data.model.ReaderChunk
 import com.tt66yy.reader.data.model.SearchResult
 import com.tt66yy.reader.data.model.ThreadDetail
 import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.NetworkClientFactory
+import com.tt66yy.reader.data.parser.ThreadDetailParser
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +109,7 @@ data class Stage2DebugUiState(
     val isRestoringReadingPosition: Boolean = false,
     val activeTextReadingProgress: HistoryEntity? = null,
     val threadDetail: ThreadDetail? = null,
+    val readerChunks: List<ReaderChunk> = emptyList(),
     val btDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
     // 浏览历史弹窗状态（版块 + 日期双锚点可叠加筛选）
     val bookmarkedTids: Set<String> = emptySet(),
@@ -588,20 +591,25 @@ class Stage2DebugViewModel(
         val isTextBoard = T66yRepository.isTextProgressTrackableBoard(thread.fid)
 
         detailLoadJob = viewModelScope.launch {
-            // 1. 读取已有进度，并写入/顶置浏览历史（严格保留已有进度字段不覆盖）
+            // 1. 读取已有进度；写入/顶置浏览历史在后台 IO 静默执行，不阻塞首屏
             val savedHistory = if (isTextBoard) {
                 runCatching { repository.getHistoryByTid(thread.tid) }.getOrNull()
             } else {
                 null
             }
-            runCatching { repository.recordBrowsingHistory(thread, previewSnapshot) }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { repository.recordBrowsingHistory(thread, previewSnapshot) }
+            }
 
-            // 2. 文学区/技术区优先命中近期 30 篇正文缓存，0ms 秒开并精准恢复进度
+            // 2. 文学区/技术区优先命中内存会话缓存或本地 30 篇正文缓存，0ms 秒开并精准恢复进度
             if (isTextBoard && !forceReload) {
                 val cachedDetail = runCatching {
                     repository.getCachedReaderTextDetail(thread)
                 }.getOrNull()
                 if (cachedDetail != null) {
+                    val cachedChunks = withContext(Dispatchers.Default) {
+                        buildReaderChunksRange(cachedDetail.paragraphs, startParagraphIndex = 0)
+                    }
                     _uiState.update {
                         it.copy(
                             activeDetailThread = thread,
@@ -610,6 +618,7 @@ class Stage2DebugViewModel(
                             isRestoringReadingPosition = false,
                             activeTextReadingProgress = savedHistory,
                             threadDetail = cachedDetail,
+                            readerChunks = cachedChunks,
                             btDownloadStages = emptyMap(),
                         )
                     }
@@ -625,62 +634,156 @@ class Stage2DebugViewModel(
                     isRestoringReadingPosition = false,
                     activeTextReadingProgress = savedHistory,
                     threadDetail = null,
+                    readerChunks = emptyList(),
                     btDownloadStages = emptyMap(),
                 )
             }
 
             var detail = repository.fetchThreadDetail(thread)
+            var chunks = if (detail.detailMode == DetailMode.TEXT_READER && detail.paragraphs.isNotEmpty()) {
+                withContext(Dispatchers.Default) {
+                    buildReaderChunksRange(detail.paragraphs, startParagraphIndex = 0)
+                }
+            } else {
+                emptyList()
+            }
+
+            // 优先 emit 首屏状态让文字立刻上屏
             _uiState.update {
                 it.copy(
                     isLoadingDetail = false,
                     threadDetail = detail,
+                    readerChunks = chunks,
                     statusBanner = detail.diagnostics.failoverNotice ?: it.statusBanner,
                 )
             }
 
             if (isTextBoard && detail.paragraphs.isNotEmpty()) {
-                runCatching { repository.saveReaderTextCache(detail) }
+                // 本地正文缓存在 Dispatchers.IO 后台静默落盘，不阻塞首屏显示
+                saveReaderTextCacheAsync(detail)
 
-                // 3. 未命中正文缓存但历史记录已加载多页时，按顺序补载至对应页数再精准定位
+                // 3. 未命中正文缓存但历史记录有阅读进度时，按批补载至覆盖上次阅读页数与位置后再精准定位
                 val targetPages = (savedHistory?.savedLoadedPages ?: 1).coerceAtMost(MAX_RESTORE_PRELOAD_PAGES)
-                if (!forceReload && targetPages > 1 && detail.loadedAuthorPages < targetPages && detail.hasMoreTextToReveal) {
+                val targetChunkIndex = savedHistory?.savedChunkIndex ?: 0
+                val needPreloadForRestore = !forceReload && detail.hasMoreContent && (
+                    detail.loadedAuthorPages < targetPages ||
+                        (targetChunkIndex > READER_HEADER_ITEM_COUNT &&
+                            chunks.size + READER_HEADER_ITEM_COUNT <= targetChunkIndex)
+                    )
+
+                if (needPreloadForRestore) {
                     _uiState.update { it.copy(isRestoringReadingPosition = true) }
                     var guard = 0
-                    while (detail.loadedAuthorPages < targetPages && detail.hasMoreTextToReveal && guard < MAX_RESTORE_PRELOAD_PAGES) {
+                    while (detail.hasMoreContent && guard < MAX_RESTORE_PRELOAD_BATCHES) {
+                        val reachedPages = detail.loadedAuthorPages >= targetPages
+                        val reachedChunk = targetChunkIndex <= READER_HEADER_ITEM_COUNT ||
+                            chunks.size + READER_HEADER_ITEM_COUNT > targetChunkIndex
+                        if (reachedPages && reachedChunk) break
+
                         guard++
-                        val nextDetail = repository.loadNextAuthorChunk(detail)
-                        if (nextDetail.paragraphs.size == detail.paragraphs.size &&
-                            nextDetail.loadedAuthorPages == detail.loadedAuthorPages
+                        val prevParagraphCount = detail.paragraphs.size
+                        val nextDetail = repository.loadNextTextBatch(detail)
+                        if (nextDetail.paragraphs.size == prevParagraphCount &&
+                            nextDetail.loadedAuthorPages == detail.loadedAuthorPages &&
+                            nextDetail.pendingFloorCount == detail.pendingFloorCount
                         ) {
                             break
                         }
+                        val appendedChunks = if (nextDetail.paragraphs.size > prevParagraphCount) {
+                            withContext(Dispatchers.Default) {
+                                buildReaderChunksRange(
+                                    paragraphs = nextDetail.paragraphs.subList(prevParagraphCount, nextDetail.paragraphs.size),
+                                    startParagraphIndex = prevParagraphCount,
+                                )
+                            }
+                        } else {
+                            emptyList()
+                        }
                         detail = nextDetail
-                        _uiState.update { it.copy(threadDetail = detail) }
+                        if (appendedChunks.isNotEmpty()) {
+                            chunks = chunks + appendedChunks
+                        }
+                        _uiState.update {
+                            it.copy(
+                                threadDetail = detail,
+                                readerChunks = chunks,
+                            )
+                        }
                     }
-                    runCatching { repository.saveReaderTextCache(detail) }
+                    saveReaderTextCacheAsync(detail)
                     _uiState.update { it.copy(isRestoringReadingPosition = false) }
+                } else if (!forceReload &&
+                    detail.pendingFloorCount == 0 &&
+                    detail.hasMoreAuthorPages &&
+                    detail.displayedCharCount < ThreadDetailParser.SHORT_FIRST_PAGE_MIN_CHARS
+                ) {
+                    // 极短首屏（< 3,000 字且有下一页）：首屏已出字后在后台静默补拉 1 页
+                    val prevParagraphCount = detail.paragraphs.size
+                    val nextDetail = repository.loadNextTextBatch(detail, maxNetworkPagesPerBatch = 1)
+                    if (nextDetail.paragraphs.size > prevParagraphCount) {
+                        val appendedChunks = withContext(Dispatchers.Default) {
+                            buildReaderChunksRange(
+                                paragraphs = nextDetail.paragraphs.subList(prevParagraphCount, nextDetail.paragraphs.size),
+                                startParagraphIndex = prevParagraphCount,
+                            )
+                        }
+                        detail = nextDetail
+                        chunks = chunks + appendedChunks
+                        _uiState.update {
+                            it.copy(
+                                threadDetail = detail,
+                                readerChunks = chunks,
+                            )
+                        }
+                        saveReaderTextCacheAsync(detail)
+                    }
                 }
             }
         }
     }
 
-    fun loadNextAuthorChunk() {
-        val currentDetail = _uiState.value.threadDetail ?: return
-        if (_uiState.value.isLoadingMoreAuthorPages || !currentDetail.hasMoreTextToReveal) return
+    fun loadNextTextBatch() {
+        val state = _uiState.value
+        val currentDetail = state.threadDetail ?: return
+        if (state.isLoadingMoreAuthorPages || !currentDetail.hasMoreContent) return
+
+        val prevParagraphCount = currentDetail.paragraphs.size
+        val existingChunks = state.readerChunks
+        val isLocalOnly = currentDetail.pendingFloorCount > 0
 
         loadMoreJob?.cancel()
         loadMoreJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingMoreAuthorPages = true) }
-            val updated = repository.loadNextAuthorChunk(currentDetail)
+            if (!isLocalOnly) {
+                _uiState.update { it.copy(isLoadingMoreAuthorPages = true) }
+            }
+            val updated = repository.loadNextTextBatch(currentDetail)
+            val updatedChunks = if (updated.paragraphs.size > prevParagraphCount) {
+                val appended = withContext(Dispatchers.Default) {
+                    buildReaderChunksRange(
+                        paragraphs = updated.paragraphs.subList(prevParagraphCount, updated.paragraphs.size),
+                        startParagraphIndex = prevParagraphCount,
+                    )
+                }
+                existingChunks + appended
+            } else {
+                existingChunks
+            }
             _uiState.update {
                 it.copy(
                     isLoadingMoreAuthorPages = false,
                     threadDetail = updated,
+                    readerChunks = updatedChunks,
                 )
             }
             if (T66yRepository.isTextProgressTrackableBoard(updated.fid) && updated.paragraphs.isNotEmpty()) {
-                runCatching { repository.saveReaderTextCache(updated) }
+                saveReaderTextCacheAsync(updated)
             }
+        }
+    }
+
+    private fun saveReaderTextCacheAsync(detail: ThreadDetail) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repository.saveReaderTextCache(detail) }
         }
     }
 
@@ -698,6 +801,7 @@ class Stage2DebugViewModel(
                 isRestoringReadingPosition = false,
                 activeTextReadingProgress = null,
                 threadDetail = null,
+                readerChunks = emptyList(),
                 btDownloadStages = emptyMap(),
             )
         }
@@ -1142,5 +1246,77 @@ class Stage2DebugViewModel(
 
     companion object {
         private const val MAX_RESTORE_PRELOAD_PAGES = 15
+        private const val MAX_RESTORE_PRELOAD_BATCHES = 20
+        private const val READER_HEADER_ITEM_COUNT = 2
+        private const val MAX_PARAGRAPH_CHUNK_LEN = 450
+        private const val MIN_PARAGRAPH_SPLIT_LEN = 320
+        private val SENTENCE_END_CHARS = setOf('。', '！', '？', '；', '”', '!', '?', ';')
+
+        /**
+         * 超长单段安全切片（在 Dispatchers.Default 后台协程预计算）：
+         * - 支持从 [startParagraphIndex] 增量计算，确保已展示段落的稳定 id 与对象引用绝不重建；
+         * - 统一剥离段首半角/全角/不换行空格与制表符；
+         * - 超过 450 字符的自然段按中文句末标点（`。！？；”`）就近拆分为 320~450 字符的连续子块。
+         */
+        fun buildReaderChunksRange(
+            paragraphs: List<String>,
+            startParagraphIndex: Int = 0,
+        ): List<ReaderChunk> {
+            if (paragraphs.isEmpty()) return emptyList()
+            val result = ArrayList<ReaderChunk>(paragraphs.size + 16)
+            paragraphs.forEachIndexed { localIdx, rawParagraph ->
+                val pIdx = startParagraphIndex + localIdx
+                val clean = rawParagraph.trimStart {
+                    it.isWhitespace() || it == '\u3000' || it == '\u00A0'
+                }
+                if (clean.isEmpty()) return@forEachIndexed
+
+                if (clean.length <= MAX_PARAGRAPH_CHUNK_LEN) {
+                    result.add(
+                        ReaderChunk(
+                            id = "p_${pIdx}_0",
+                            text = clean,
+                            isFirstChunkOfParagraph = true,
+                            isLastChunkOfParagraph = true,
+                        ),
+                    )
+                    return@forEachIndexed
+                }
+
+                var start = 0
+                var subIdx = 0
+                val totalLen = clean.length
+                while (start < totalLen) {
+                    val remaining = totalLen - start
+                    val end = if (remaining <= MAX_PARAGRAPH_CHUNK_LEN) {
+                        totalLen
+                    } else {
+                        val maxEnd = (start + MAX_PARAGRAPH_CHUNK_LEN).coerceAtMost(totalLen)
+                        val minEnd = (start + MIN_PARAGRAPH_SPLIT_LEN).coerceAtMost(maxEnd)
+                        var splitPos = -1
+                        for (i in (maxEnd - 1) downTo minEnd) {
+                            if (clean[i] in SENTENCE_END_CHARS) {
+                                splitPos = i + 1
+                                break
+                            }
+                        }
+                        if (splitPos > start) splitPos else maxEnd
+                    }
+
+                    val piece = clean.substring(start, end)
+                    result.add(
+                        ReaderChunk(
+                            id = "p_${pIdx}_$subIdx",
+                            text = piece,
+                            isFirstChunkOfParagraph = subIdx == 0,
+                            isLastChunkOfParagraph = end >= totalLen,
+                        ),
+                    )
+                    start = end
+                    subIdx++
+                }
+            }
+            return result
+        }
     }
 }
