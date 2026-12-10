@@ -10,12 +10,23 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        val rawRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.trim()?.takeIf { it.isNotEmpty() }
+        val ciRunNumber = rawRunNumber?.toIntOrNull() ?: 1
+        val resolvedVersionName = "0.2.$ciRunNumber"
+        val buildTimeCst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Shanghai"))
+            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        val buildVersionLabel = if (rawRunNumber != null) {
+            "v$resolvedVersionName · r$rawRunNumber"
+        } else {
+            "v$resolvedVersionName · local"
+        }
         applicationId = "com.tt66yy.reader"
         minSdk = 26
         targetSdk = 36
         versionCode = 10 + ciRunNumber
-        versionName = "0.2.$ciRunNumber"
+        versionName = resolvedVersionName
+        buildConfigField("String", "BUILD_TIME", "\"$buildTimeCst\"")
+        buildConfigField("String", "BUILD_VERSION_LABEL", "\"$buildVersionLabel\"")
     }
 
     signingConfigs {

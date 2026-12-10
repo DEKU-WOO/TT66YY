@@ -111,6 +111,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -127,6 +128,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Precision
+import com.tt66yy.reader.BuildConfig
 import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.HistoryEntity
 import com.tt66yy.reader.data.local.ThumbnailStore
@@ -557,7 +559,37 @@ private fun DomainControlHeader(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
             )
+
+            val buildInfoTextStyle = TextStyle(
+                fontSize = 9.5.sp,
+                lineHeight = 11.5.sp,
+                fontFeatureSettings = "tnum",
+            )
+            val buildInfoColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = BuildConfig.BUILD_VERSION_LABEL,
+                    style = buildInfoTextStyle,
+                    color = buildInfoColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = BuildConfig.BUILD_TIME,
+                    style = buildInfoTextStyle,
+                    color = buildInfoColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             Surface(
                 shape = CircleShape,
@@ -577,6 +609,8 @@ private fun DomainControlHeader(
                     text = "主题:${themeMode.label}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
