@@ -111,6 +111,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -564,16 +565,17 @@ private fun DomainControlHeader(
             )
 
             val buildInfoTextStyle = TextStyle(
-                fontSize = 9.5.sp,
-                lineHeight = 11.5.sp,
+                fontSize = 8.sp,
+                lineHeight = 9.5.sp,
                 fontFeatureSettings = "tnum",
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
             )
             val buildInfoColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 8.dp),
-                verticalArrangement = Arrangement.Center,
+                verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
             ) {
                 Text(
                     text = BuildConfig.BUILD_VERSION_LABEL,
