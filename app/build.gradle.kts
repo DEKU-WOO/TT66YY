@@ -1,3 +1,7 @@
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
@@ -13,8 +17,8 @@ android {
         val rawRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.trim()?.takeIf { it.isNotEmpty() }
         val ciRunNumber = rawRunNumber?.toIntOrNull() ?: 1
         val resolvedVersionName = "0.2.$ciRunNumber"
-        val buildTimeCst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Shanghai"))
-            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        val buildTimeCst = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
         val buildVersionLabel = if (rawRunNumber != null) {
             "v$resolvedVersionName · r$rawRunNumber"
         } else {
