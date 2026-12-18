@@ -1,10 +1,12 @@
 package com.tt66yy.reader.data.parser
 
+import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.model.HashSearchFormSchema
 import com.tt66yy.reader.data.model.HashSearchItem
 import com.tt66yy.reader.data.model.HashSearchResult
 import com.tt66yy.reader.data.network.T66yHttpClient
 import kotlinx.coroutines.delay
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -60,19 +62,33 @@ class HashSearchParser(
         val diag = "GET HTTP ${fetch.diagnostics.httpStatusCode} · ${fetch.diagnostics.fetchDurationMs}ms"
 
         if (!fetch.isSuccessful || fetch.html.isBlank()) {
+            val notice = fetch.diagnostics.errorMessage ?: "无法打开番号搜索页面"
+            AppLogger.i(
+                TAG,
+                "GET probe failed: url=$formUrl finalUrl=${fetch.diagnostics.finalUrl} " +
+                    "httpCode=${fetch.diagnostics.httpStatusCode} charset=${fetch.diagnostics.detectedCharset} notice=$notice",
+            )
             return FormSchemaFetchResult(
                 schema = null,
-                siteNotice = fetch.diagnostics.errorMessage ?: "无法打开番号搜索页面",
+                siteNotice = notice,
                 diagnostic = diag,
             )
         }
 
         val doc = Jsoup.parse(fetch.html)
-        val form = locateHashSearchForm(doc)
+        val allForms = doc.select("form")
+        val formsSummary = summarizeForms(allForms)
+        val form = locateHashSearchForm(allForms)
         if (form == null) {
             val notice = HtmlParseUtils.extractPhpWindSiteNotice(
                 doc = doc,
                 fallbackNotice = "未检测到番号搜索表单，请确认是否已登录",
+            )
+            AppLogger.i(
+                TAG,
+                "GET probe no matching hash form: url=$formUrl finalUrl=${fetch.diagnostics.finalUrl} " +
+                    "httpCode=${fetch.diagnostics.httpStatusCode} charset=${fetch.diagnostics.detectedCharset} " +
+                    "formsCount=${allForms.size} candidates=[$formsSummary] siteNotice=$notice",
             )
             return FormSchemaFetchResult(
                 schema = null,
@@ -87,22 +103,18 @@ class HashSearchParser(
                 doc = doc,
                 fallbackNotice = "未找到番号关键词输入框",
             )
+            AppLogger.i(
+                TAG,
+                "GET probe missing keyword input: url=$formUrl finalUrl=${fetch.diagnostics.finalUrl} " +
+                    "httpCode=${fetch.diagnostics.httpStatusCode} charset=${fetch.diagnostics.detectedCharset} " +
+                    "formsCount=${allForms.size} candidates=[$formsSummary] siteNotice=$notice",
+            )
             return FormSchemaFetchResult(
                 schema = null,
                 siteNotice = notice,
                 diagnostic = diag,
             )
         }
-
-        val rawAction = form.attr("action").trim()
-        val actionUrl = if (rawAction.isBlank()) {
-            formUrl
-        } else {
-            HtmlParseUtils.resolveUrl(rawAction, baseUrl) ?: httpClient.buildUrl(rawAction, baseUrl)
-        }
-
-        val rawMethod = form.attr("method").trim().uppercase()
-        val method = if (rawMethod == "GET") "GET" else "POST"
 
         val hiddenFields = linkedMapOf<String, String>()
         form.select("input[type=hidden]").forEach { input ->
@@ -111,6 +123,17 @@ class HashSearchParser(
                 hiddenFields[name] = input.attr("value")
             }
         }
+
+        val rawAction = form.attr("action").trim()
+        val actionUrl = resolveHashActionUrl(
+            rawAction = rawAction,
+            formUrl = formUrl,
+            baseUrl = baseUrl,
+            hiddenFields = hiddenFields,
+        )
+
+        val rawMethod = form.attr("method").trim().uppercase()
+        val method = if (rawMethod == "GET") "GET" else "POST"
 
         val submitEl = form.select("input[type=submit], button[type=submit], button:not([type])")
             .firstOrNull { it.attr("name").isNotBlank() }
@@ -135,6 +158,15 @@ class HashSearchParser(
             cachedBaseUrl = baseUrl
             cachedSchema = schema
         }
+
+        AppLogger.i(
+            TAG,
+            "GET probe matched: url=$formUrl finalUrl=${fetch.diagnostics.finalUrl} " +
+                "httpCode=${fetch.diagnostics.httpStatusCode} charset=$charsetName " +
+                "formsCount=${allForms.size} candidates=[$formsSummary] -> " +
+                "schema(actionUrl=${schema.actionUrl}, method=${schema.method}, " +
+                "keywordField=${schema.keywordField}, hidden=${schema.hiddenFields}, submit=${schema.submitField})",
+        )
 
         return FormSchemaFetchResult(
             schema = schema,
@@ -191,17 +223,26 @@ class HashSearchParser(
             fields[name] = value
         }
 
-        val fetch = if (schema.method == "GET") {
-            val encodedParams = fields.entries.joinToString("&") { (k, v) ->
-                val ek = URLEncoder.encode(k, formCharset.name())
-                val ev = URLEncoder.encode(v, formCharset.name())
-                "$ek=$ev"
-            }
+        val (requestUrl, fetch) = if (schema.method == "GET") {
+            val hasActionInUrl = schema.actionUrl.contains(
+                Regex("""[?&]action=hash(?:&|$)""", RegexOption.IGNORE_CASE),
+            )
+            val encodedParams = fields.entries
+                .filterNot { (k, _) -> hasActionInUrl && k.equals("action", ignoreCase = true) }
+                .joinToString("&") { (k, v) ->
+                    val ek = URLEncoder.encode(k, formCharset.name())
+                    val ev = URLEncoder.encode(v, formCharset.name())
+                    "$ek=$ev"
+                }
             val separator = if (schema.actionUrl.contains('?')) "&" else "?"
-            val targetUrl = "${schema.actionUrl}$separator$encodedParams"
-            httpClient.getHtml(url = targetUrl, referer = referer)
+            val targetUrl = if (encodedParams.isBlank()) {
+                schema.actionUrl
+            } else {
+                "${schema.actionUrl}$separator$encodedParams"
+            }
+            targetUrl to httpClient.getHtml(url = targetUrl, referer = referer)
         } else {
-            httpClient.postFormHtml(
+            schema.actionUrl to httpClient.postFormHtml(
                 url = schema.actionUrl,
                 formFields = fields,
                 formCharset = formCharset,
@@ -209,18 +250,29 @@ class HashSearchParser(
             )
         }
 
+        val submittedKeysSummary = fields.entries.joinToString(", ") { (k, v) ->
+            if (k == schema.keywordField) "$k=<kw>" else "$k=$v"
+        }
         val baseDiag = "${schema.method} HTTP ${fetch.diagnostics.httpStatusCode} · ${fetch.diagnostics.fetchDurationMs}ms"
         if (!fetch.isSuccessful || fetch.html.isBlank()) {
+            val notice = fetch.diagnostics.errorMessage ?: "番号搜索请求失败"
+            AppLogger.i(
+                TAG,
+                "Submit failed: requestUrl=$requestUrl method=${schema.method} " +
+                    "keywordField=${schema.keywordField} submittedKeys=[$submittedKeysSummary] " +
+                    "httpCode=${fetch.diagnostics.httpStatusCode} finalUrl=${fetch.diagnostics.finalUrl} " +
+                    "parsedCount=0 siteNotice=$notice",
+            )
             return HashSearchResult(
                 items = emptyList(),
-                siteNotice = fetch.diagnostics.errorMessage ?: "番号搜索请求失败",
+                siteNotice = notice,
                 diagnostic = baseDiag,
             )
         }
 
         val doc = Jsoup.parse(fetch.html)
         val items = parseHashSearchItems(doc)
-        val siteNotice = if (items.isEmpty()) {
+        val rawNotice = if (items.isEmpty()) {
             HtmlParseUtils.extractPhpWindSiteNotice(
                 doc = doc,
                 fallbackNotice = "未找到相关资源",
@@ -228,6 +280,21 @@ class HashSearchParser(
         } else {
             null
         }
+        val siteNotice = if (rawNotice != null &&
+            (rawNotice.contains("請選擇板塊") || rawNotice.contains("请选择板块"))
+        ) {
+            "$rawNotice（未命中 action=hash：${schema.method} $requestUrl，可在设置-运行日志导出排查）"
+        } else {
+            rawNotice
+        }
+
+        AppLogger.i(
+            TAG,
+            "Submit done: requestUrl=$requestUrl method=${schema.method} " +
+                "keywordField=${schema.keywordField} submittedKeys=[$submittedKeysSummary] " +
+                "httpCode=${fetch.diagnostics.httpStatusCode} finalUrl=${fetch.diagnostics.finalUrl} " +
+                "parsedCount=${items.size} siteNotice=${siteNotice ?: "-"}",
+        )
 
         return HashSearchResult(
             items = items,
@@ -236,34 +303,79 @@ class HashSearchParser(
         )
     }
 
-    private fun locateHashSearchForm(doc: Document): Element? {
-        val forms = doc.select("form")
-        val primary = forms.firstOrNull { form ->
-            val action = form.attr("action")
-            val matchesAction = action.isBlank() || action.contains("search.php", ignoreCase = true)
-            if (!matchesAction) return@firstOrNull false
+    private fun resolveHashActionUrl(
+        rawAction: String,
+        formUrl: String,
+        baseUrl: String,
+        hiddenFields: Map<String, String>,
+    ): String {
+        val cleanedRaw = rawAction.substringBefore('#').trim()
+        val resolved = if (cleanedRaw.isBlank()) {
+            formUrl
+        } else {
+            HtmlParseUtils.resolveUrl(cleanedRaw, baseUrl) ?: httpClient.buildUrl(cleanedRaw, baseUrl)
+        }.substringBefore('#')
+
+        val hasActionHashInUrl = resolved.toHttpUrlOrNull()
+            ?.queryParameter("action")
+            ?.equals("hash", ignoreCase = true) == true
+        val hasActionHashInHidden = hiddenFields.entries.any { (k, v) ->
+            k.equals("action", ignoreCase = true) && v.equals("hash", ignoreCase = true)
+        }
+
+        if (hasActionHashInUrl || hasActionHashInHidden) {
+            return resolved
+        }
+
+        // 强约束：确保提交目标保留 search.php?action=hash，绝不掉入普通版块搜索
+        val parsed = resolved.toHttpUrlOrNull()
+        return if (parsed != null && parsed.encodedPath.contains("search.php", ignoreCase = true)) {
+            parsed.newBuilder()
+                .setQueryParameter("action", "hash")
+                .build()
+                .toString()
+        } else {
+            formUrl
+        }
+    }
+
+    private fun summarizeForms(forms: List<Element>): String {
+        if (forms.isEmpty()) return "none"
+        return forms.mapIndexed { idx, form ->
+            val action = form.attr("action").ifBlank { "<empty>" }
+            val method = form.attr("method").ifBlank { "<default>" }
+            val inputs = form.select("input, button")
+                .mapNotNull { el ->
+                    val name = el.attr("name").trim()
+                    if (name.isBlank()) null else "$name(${el.attr("type").ifBlank { el.tagName() }})"
+                }
+                .joinToString(",")
+            "#$idx{action=$action,method=$method,inputs=[$inputs]}"
+        }.joinToString("; ")
+    }
+
+    private fun locateHashSearchForm(forms: List<Element>): Element? {
+        return forms.firstOrNull { form ->
             if (extractKeywordInputName(form).isNullOrBlank()) return@firstOrNull false
 
-            val hasHashHidden = form.select("input[type=hidden]").any { input ->
-                input.attr("name").contains("hash", ignoreCase = true) ||
-                    input.attr("value").contains("hash", ignoreCase = true)
-            }
-            val formText = form.text()
-            val hasHashLabel = formText.contains("關鍵詞") ||
-                formText.contains("关键词") ||
-                formText.contains("番號") ||
-                formText.contains("番号") ||
-                formText.contains("精確匹配") ||
-                formText.contains("精确匹配")
-
-            hasHashHidden || hasHashLabel
-        }
-        if (primary != null) return primary
-
-        return forms.firstOrNull { form ->
             val action = form.attr("action")
-            (action.isBlank() || action.contains("search.php", ignoreCase = true)) &&
-                !extractKeywordInputName(form).isNullOrBlank()
+            val hasActionHashAttr = action.contains("action=hash", ignoreCase = true)
+            val hasActionHashHidden = form.select("input[type=hidden]").any { input ->
+                input.attr("name").equals("action", ignoreCase = true) &&
+                    input.attr("value").equals("hash", ignoreCase = true)
+            }
+            if (hasActionHashAttr || hasActionHashHidden) {
+                return@firstOrNull true
+            }
+
+            val formAndParentText = buildString {
+                append(form.text())
+                form.parent()?.let { append(' ').append(it.text()) }
+                form.closest("table, div")?.let { append(' ').append(it.text()) }
+            }
+            HASH_FORM_TEXT_MARKERS.any { marker ->
+                formAndParentText.contains(marker, ignoreCase = true)
+            }
         }
     }
 
@@ -380,7 +492,15 @@ class HashSearchParser(
     }
 
     companion object {
+        private const val TAG = "HashSearch"
         private const val SEARCH_COOLDOWN_RETRY_MS = 2200L
         private const val FRIENDLY_TOO_FAST_NOTICE = "站点限制搜索间隔为 2 秒，请稍候片刻再试"
+        private val HASH_FORM_TEXT_MARKERS = listOf(
+            "搜索番號",
+            "搜索番号",
+            "精確匹配",
+            "精确匹配",
+            "rmdown.com",
+        )
     }
 }
