@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.jsoup.Jsoup
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -75,19 +76,20 @@ class AppUpdateManager(
                 val candidates = buildMetadataCandidates(config)
                 var lastError: Throwable? = null
 
-                for ((label, url) in candidates) {
+                for ((label, urlType, url) in candidates) {
                     val attempt = runCatching {
                         val req = Request.Builder()
                             .url(url)
                             .get()
                             .header("Accept", "application/vnd.github+json")
-                            .header("User-Agent", "TT66YY-Android/${BuildConfig.VERSION_NAME}")
+                            .header("User-Agent", UPDATER_USER_AGENT)
                             .build()
                         okHttpClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) {
-                                throw IOException("HTTP ${resp.code}")
-                            }
                             val body = resp.body.string()
+                            if (!resp.isSuccessful) {
+                                val snippet = body.replace(Regex("\\s+"), " ").trim().take(120)
+                                throw IOException("HTTP ${resp.code}${if (snippet.isNotBlank()) " ($snippet)" else ""}")
+                            }
                             parseReleaseJson(body)
                         }
                     }
@@ -103,7 +105,7 @@ class AppUpdateManager(
                         val costMs = SystemClock.elapsedRealtime() - startMs
                         AppLogger.i(
                             "Update",
-                            "检查更新完成 ($label, ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
+                            "检查更新完成 ($label [$urlType], ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
                         )
                         return@runCatching UpdateCheckResult(
                             latestRelease = release,
@@ -112,8 +114,34 @@ class AppUpdateManager(
                         )
                     } else {
                         lastError = attempt.exceptionOrNull()
-                        AppLogger.i("Update", "检查更新通道失败 ($label): ${lastError?.message}")
+                        AppLogger.i("Update", "检查更新通道失败 ($label [$urlType]): ${lastError?.message}")
                     }
+                }
+
+                // 所有 API 通道均失败时，走 GitHub 网页 releases/latest 重定向兜底
+                val webFallback = runCatching { fetchLatestReleaseViaWebRedirect(config) }
+                if (webFallback.isSuccess) {
+                    val (webLabel, release) = webFallback.getOrThrow()
+                    val hasNew = isRemoteNewer(
+                        remoteTag = release.tagName,
+                        apkFileName = release.apkFileName,
+                        currentVersionName = BuildConfig.VERSION_NAME,
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                    )
+                    val costMs = SystemClock.elapsedRealtime() - startMs
+                    AppLogger.i(
+                        "Update",
+                        "检查更新完成 ($webLabel [web-redirect], ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
+                    )
+                    return@runCatching UpdateCheckResult(
+                        latestRelease = release,
+                        hasNewVersion = hasNew,
+                        checkedVia = webLabel,
+                    )
+                } else {
+                    val webErr = webFallback.exceptionOrNull()
+                    AppLogger.i("Update", "检查更新网页兜底失败 [web-redirect]: ${webErr?.message}")
+                    lastError = webErr ?: lastError
                 }
 
                 throw lastError ?: IOException("无法获取最新版本信息，请稍后重试")
@@ -148,7 +176,7 @@ class AppUpdateManager(
                     val req = Request.Builder()
                         .url(url)
                         .get()
-                        .header("User-Agent", "TT66YY-Android/${BuildConfig.VERSION_NAME}")
+                        .header("User-Agent", UPDATER_USER_AGENT)
                         .build()
 
                     okHttpClient.newCall(req).execute().use { resp ->
@@ -245,16 +273,161 @@ class AppUpdateManager(
         }
     }
 
-    private fun buildMetadataCandidates(config: UpdateConfig): List<Pair<String, String>> {
-        val list = mutableListOf<Pair<String, String>>()
+    private data class MetadataCandidate(
+        val label: String,
+        val urlType: String,
+        val url: String,
+    )
+
+    private fun buildMetadataCandidates(config: UpdateConfig): List<MetadataCandidate> {
+        val list = mutableListOf<MetadataCandidate>()
         if (config.useMirror) {
-            val prefix = config.effectiveMirrorPrefix()
-            if (prefix.isNotBlank()) {
-                list += "${config.selectedMirror.label} 镜像" to "${prefix}$LATEST_RELEASE_API_URL"
+            val selectedPrefix = config.effectiveMirrorPrefix()
+            if (selectedPrefix.isNotBlank()) {
+                list += MetadataCandidate(
+                    label = "${config.selectedMirror.label} 镜像",
+                    urlType = "mirror-api",
+                    url = "${selectedPrefix}$LATEST_RELEASE_API_URL",
+                )
+            }
+            UpdateMirrorOption.entries
+                .filter { it != UpdateMirrorOption.CUSTOM && it != config.selectedMirror }
+                .forEach { fallback ->
+                    list += MetadataCandidate(
+                        label = "${fallback.label} (备用)",
+                        urlType = "mirror-api",
+                        url = "${fallback.defaultPrefix}$LATEST_RELEASE_API_URL",
+                    )
+                }
+        }
+        list += MetadataCandidate(
+            label = "GitHub 直连",
+            urlType = "direct-api",
+            url = LATEST_RELEASE_API_URL,
+        )
+        return list
+    }
+
+    private fun fetchLatestReleaseViaWebRedirect(config: UpdateConfig): Pair<String, ReleaseInfo> {
+        val noRedirectClient = okHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        val webCandidates = buildList {
+            if (config.useMirror) {
+                val selectedPrefix = config.effectiveMirrorPrefix()
+                if (selectedPrefix.isNotBlank()) {
+                    add("${config.selectedMirror.label} 网页" to "${selectedPrefix}$LATEST_RELEASE_WEB_URL")
+                }
+                UpdateMirrorOption.entries
+                    .filter { it != UpdateMirrorOption.CUSTOM && it != config.selectedMirror }
+                    .forEach { fallback ->
+                        add("${fallback.label} 网页" to "${fallback.defaultPrefix}$LATEST_RELEASE_WEB_URL")
+                    }
+            }
+            add("GitHub 网页直连" to LATEST_RELEASE_WEB_URL)
+        }
+
+        var lastWebError: Throwable? = null
+        for ((label, webUrl) in webCandidates) {
+            val attempt = runCatching {
+                val req = Request.Builder()
+                    .url(webUrl)
+                    .get()
+                    .header("User-Agent", UPDATER_USER_AGENT)
+                    .build()
+
+                val tagName = noRedirectClient.newCall(req).execute().use { resp ->
+                    val location = resp.header("Location").orEmpty()
+                    val resolvedTarget = location.ifBlank { resp.request.url.toString() }
+                    val tagFromLocation = RELEASE_TAG_REGEX.find(resolvedTarget)?.groupValues?.getOrNull(1)
+                    if (!tagFromLocation.isNullOrBlank()) {
+                        tagFromLocation
+                    } else if (resp.isSuccessful) {
+                        val body = resp.body.string()
+                        RELEASE_TAG_REGEX.find(body)?.groupValues?.getOrNull(1)
+                            ?: throw IOException("网页未返回 /releases/tag/<tag> (HTTP ${resp.code})")
+                    } else {
+                        val snippet = resp.body.string().replace(Regex("\\s+"), " ").trim().take(120)
+                        throw IOException("HTTP ${resp.code}${if (snippet.isNotBlank()) " ($snippet)" else ""}")
+                    }
+                }
+
+                val (apkName, apkUrl) = resolveApkAssetFromExpandedPage(tagName, config)
+                label to ReleaseInfo(
+                    tagName = tagName,
+                    title = tagName,
+                    releaseNotes = "通过 $label 检测到新版本 $tagName。",
+                    publishedAt = "",
+                    apkFileName = apkName,
+                    apkDownloadUrl = apkUrl,
+                    apkSizeBytes = 0L,
+                )
+            }
+
+            if (attempt.isSuccess) {
+                return attempt.getOrThrow()
+            } else {
+                lastWebError = attempt.exceptionOrNull()
+                AppLogger.i("Update", "网页重定向兜底失败 ($label [web-redirect]): ${lastWebError?.message}")
             }
         }
-        list += "GitHub 直连" to LATEST_RELEASE_API_URL
-        return list
+
+        throw lastWebError ?: IOException("GitHub releases/latest 网页重定向解析失败")
+    }
+
+    private fun resolveApkAssetFromExpandedPage(
+        tagName: String,
+        config: UpdateConfig,
+    ): Pair<String, String> {
+        val rawExpandedUrl = "https://github.com/$GITHUB_REPO/releases/expanded_assets/$tagName"
+        val candidates = buildList {
+            if (config.useMirror) {
+                val selectedPrefix = config.effectiveMirrorPrefix()
+                if (selectedPrefix.isNotBlank()) {
+                    add("${selectedPrefix}$rawExpandedUrl")
+                }
+            }
+            add(rawExpandedUrl)
+        }
+
+        for (url in candidates) {
+            val found = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("User-Agent", UPDATER_USER_AGENT)
+                    .build()
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val html = resp.body.string()
+                    val doc = Jsoup.parse(html)
+                    val apkHref = doc.select("a[href]")
+                        .map { it.attr("href").trim() }
+                        .firstOrNull { href ->
+                            href.contains("/releases/download/", ignoreCase = true) &&
+                                href.endsWith(".apk", ignoreCase = true)
+                        } ?: return@use null
+
+                    val absoluteUrl = when {
+                        apkHref.startsWith("http://", ignoreCase = true) ||
+                            apkHref.startsWith("https://", ignoreCase = true) -> apkHref
+                        apkHref.startsWith("/") -> "https://github.com$apkHref"
+                        else -> "https://github.com/$apkHref"
+                    }
+                    val fileName = absoluteUrl.substringAfterLast('/').ifBlank { "TT66YY-$tagName.apk" }
+                    fileName to absoluteUrl
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+
+        // 兜底按 CI 命名规则构造 APK 链接
+        val runNum = RUN_NUMBER_REGEX.find(tagName)?.groupValues?.getOrNull(1)
+        val fallbackName = if (runNum != null) "TT66YY-release-r$runNum.apk" else "TT66YY-$tagName.apk"
+        val fallbackUrl = "https://github.com/$GITHUB_REPO/releases/download/$tagName/$fallbackName"
+        return fallbackName to fallbackUrl
     }
 
     private fun buildDownloadCandidates(rawUrl: String, config: UpdateConfig): List<Pair<String, String>> {
@@ -311,7 +484,10 @@ class AppUpdateManager(
     companion object {
         const val GITHUB_REPO = "DEKU-WOO/TT66YY"
         const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+        const val LATEST_RELEASE_WEB_URL = "https://github.com/$GITHUB_REPO/releases/latest"
+        private const val UPDATER_USER_AGENT = "TT66YY-Android-Updater"
 
+        private val RELEASE_TAG_REGEX = Regex("""/releases/tag/([^/?#"'\s<>]+)""", RegexOption.IGNORE_CASE)
         private val RUN_NUMBER_REGEX = Regex("(?:^|[-_.\\s])r(\\d+)(?:\\.apk|$)", RegexOption.IGNORE_CASE)
         private val SEMVER_REGEX = Regex("v?(\\d+)\\.(\\d+)\\.(\\d+)")
 
