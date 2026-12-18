@@ -55,3 +55,13 @@ jobs:
         with:
           name: TT66YY-release-apk
           path: app/build/outputs/apk/release/TT66YY-release-r${{ github.run_number }}.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2.${{ github.run_number }}-r${{ github.run_number }}
+          name: TT66YY v0.2.${{ github.run_number }} · r${{ github.run_number }}
+          files: app/build/outputs/apk/release/TT66YY-release-r${{ github.run_number }}.apk
+          draft: false
+          prerelease: false
+          generate_release_notes: true

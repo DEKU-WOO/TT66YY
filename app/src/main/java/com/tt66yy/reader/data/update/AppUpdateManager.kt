@@ -344,6 +344,8 @@ class AppUpdateManager(
                     val tagFromLocation = RELEASE_TAG_REGEX.find(resolvedTarget)?.groupValues?.getOrNull(1)
                     if (!tagFromLocation.isNullOrBlank()) {
                         tagFromLocation
+                    } else if (resp.code in 300..399) {
+                        throw IOException("HTTP ${resp.code} 重定向未指向 /releases/tag/ (Location=${location.ifBlank { "<empty>" }})")
                     } else if (resp.isSuccessful) {
                         val body = resp.body.string()
                         RELEASE_TAG_REGEX.find(body)?.groupValues?.getOrNull(1)
