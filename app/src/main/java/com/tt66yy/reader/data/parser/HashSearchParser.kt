@@ -325,7 +325,7 @@ class HashSearchParser(
             val magnetUrl = rawMagnet
                 ?: if (hash.length >= 43) "magnet:?xt=urn:btih:${hash.drop(3)}" else ""
 
-            val titleTd = rmdownAnchor.closest("td") ?: tds.first()
+            val titleTd = rmdownAnchor.closest("td") ?: tds[0]
             val title = extractCleanTitleFromCell(titleTd).ifBlank { hash.ifBlank { rmdownUrl } }
 
             val siblingTexts = tds.filter { it != titleTd }.map { it.text().trim() }
