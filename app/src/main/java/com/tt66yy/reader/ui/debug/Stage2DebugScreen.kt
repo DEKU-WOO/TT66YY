@@ -487,6 +487,7 @@ fun Stage2DebugScreen(
             isSearching = uiState.isHashSearching,
             result = uiState.hashSearchResult,
             downloadStages = uiState.hashSearchDownloadStages,
+            toastState = toastState,
             maxSheetHeightDp = lockedMaxSheetHeightDp,
             onSearch = viewModel::searchByHash,
             onDownloadBt = viewModel::downloadHashBtTorrent,
@@ -584,7 +585,9 @@ fun Stage2DebugScreen(
         )
     }
 
-    DreamyToastHost(state = toastState, bottomOffset = 60.dp)
+    if (!showHashSearchSheet) {
+        DreamyToastHost(state = toastState, bottomOffset = 60.dp)
+    }
 }
 
 @Composable

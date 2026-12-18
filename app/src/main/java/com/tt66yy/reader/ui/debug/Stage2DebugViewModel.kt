@@ -1250,10 +1250,19 @@ class Stage2DebugViewModel(
                     )
                 }
             }
+            val toastMessage = when {
+                result.success && result.savedToWebDav -> {
+                    if (result.message.contains("飞牛")) result.message else "已保存种子至飞牛：${result.message}"
+                }
+                result.success -> {
+                    if (result.message.contains("本地")) result.message else "已保存种子到本地：${result.message}"
+                }
+                else -> result.message.ifBlank { "取种失败，请稍后重试" }
+            }
             _uiState.update { state ->
                 state.copy(
                     hashSearchDownloadStages = state.hashSearchDownloadStages - item.uniqueKey,
-                    statusBanner = result.message,
+                    statusBanner = toastMessage,
                 )
             }
         }

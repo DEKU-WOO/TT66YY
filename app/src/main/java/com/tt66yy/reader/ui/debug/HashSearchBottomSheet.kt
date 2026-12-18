@@ -81,6 +81,7 @@ fun HashSearchBottomSheet(
     isSearching: Boolean,
     result: HashSearchResult?,
     downloadStages: Map<String, BtDownloadStage>,
+    toastState: DreamyToastState,
     maxSheetHeightDp: Dp,
     onSearch: (String) -> Unit,
     onDownloadBt: (HashSearchItem) -> Unit,
@@ -279,6 +280,9 @@ fun HashSearchBottomSheet(
                 }
             }
         }
+
+        // 在 ModalBottomSheet 所属 Dialog Window 内挂载同一份 DreamyToastHost，确保弹窗内提示不被遮挡
+        DreamyToastHost(state = toastState, bottomOffset = 20.dp)
     }
 }
 
@@ -360,5 +364,8 @@ internal fun BtActionButtonsRow(
                 Text("复制磁力", style = MaterialTheme.typography.labelSmall)
             }
         }
+
+        // 在 ModalBottomSheet 所属 Dialog Window 内挂载同一份 DreamyToastHost，确保弹窗内提示不被遮挡
+        DreamyToastHost(state = toastState, bottomOffset = 20.dp)
     }
 }
