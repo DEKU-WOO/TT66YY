@@ -146,6 +146,7 @@ import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.repository.T66yRepository
+import com.tt66yy.reader.data.update.DownloadProgress
 import com.tt66yy.reader.ui.theme.ThemeMode
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
@@ -568,58 +569,7 @@ fun Stage2DebugScreen(
     }
 
     if (uiState.settingsSheet.isDownloadingUpdate && !showSettingsSheet) {
-        val progress = uiState.settingsSheet.updateDownloadProgress
-        BasicAlertDialog(onDismissRequest = {}) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                ),
-                tonalElevation = 6.dp,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp, vertical = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "正在下载更新",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (progress != null && progress.fraction >= 0f) {
-                        LinearProgressIndicator(
-                            progress = { progress.fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp),
-                        )
-                        val pct = (progress.fraction * 100).toInt()
-                        Text(
-                            text = "通道：${progress.sourceLabel} · $pct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp),
-                        )
-                        Text(
-                            text = "正在连接加速通道…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
+        UpdateDownloadProgressDialog(progress = uiState.settingsSheet.updateDownloadProgress)
     }
 
     if (showWebViewLoginDialog) {
@@ -2483,6 +2433,64 @@ private fun AddCustomDomainDialog(
                     ) {
                         Text("保存并切换", style = MaterialTheme.typography.labelLarge)
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UpdateDownloadProgressDialog(
+    progress: DownloadProgress?,
+) {
+    BasicAlertDialog(onDismissRequest = {}) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+            ),
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "正在下载更新",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (progress != null && progress.fraction >= 0f) {
+                    LinearProgressIndicator(
+                        progress = { progress.fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp),
+                    )
+                    val pct = (progress.fraction * 100).toInt()
+                    Text(
+                        text = "通道：${progress.sourceLabel} · $pct%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp),
+                    )
+                    Text(
+                        text = "正在连接加速通道…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
