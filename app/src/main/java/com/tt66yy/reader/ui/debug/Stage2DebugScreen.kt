@@ -176,6 +176,7 @@ fun Stage2DebugScreen(
     // 测量顶部控制区域（版块标签行正上方）底边高度，用于悬浮底部弹窗红线精准限高
     var topHeaderBottomPx by remember { mutableFloatStateOf(0f) }
     var showAddDomainDialog by remember { mutableStateOf(false) }
+    var showHashSearchSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showWebViewLoginDialog by remember { mutableStateOf(false) }
@@ -270,6 +271,7 @@ fun Stage2DebugScreen(
     // 版块列表最顶层根状态：2 秒内二次返回退出 App，不干扰详情页/弹窗/搜索页返回逻辑
     var lastBackPressAtMs by remember { mutableLongStateOf(0L) }
     val isRootBoardListState = pagerState.currentPage == 0 &&
+        !showHashSearchSheet &&
         !showSettingsSheet &&
         !showHistorySheet &&
         !showAddDomainDialog &&
@@ -334,6 +336,13 @@ fun Stage2DebugScreen(
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         showHistorySheet = true
+    }
+    val openHashSearchAction: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        viewModel.resetHashSearchState()
+        viewModel.warmupHashSearchForm()
+        showHashSearchSheet = true
     }
 
     Scaffold(
@@ -423,6 +432,7 @@ fun Stage2DebugScreen(
                             scope.launch { currentListState.scrollToItem(0) }
                             viewModel.loadBoardPage(uiState.selectedBoard, current + 1, forceRefresh = false)
                         },
+                        onOpenHashSearch = openHashSearchAction,
                         onOpenHistory = openHistoryAction,
                         onOpenSettings = openSettingsAction,
                         onThreadClick = { thread -> viewModel.openThreadDetail(thread) },
@@ -441,6 +451,7 @@ fun Stage2DebugScreen(
                             val current = uiState.searchResult?.currentPage ?: 1
                             viewModel.executeSearch(current + 1)
                         },
+                        onOpenHashSearch = openHashSearchAction,
                         onOpenHistory = openHistoryAction,
                         onOpenSettings = openSettingsAction,
                         onThreadClick = { thread ->
@@ -461,6 +472,25 @@ fun Stage2DebugScreen(
                 showAddDomainDialog = false
                 viewModel.addCustomDomain(raw)
             },
+        )
+    }
+
+    if (showHashSearchSheet) {
+        val screenHeightDp = configuration.screenHeightDp.dp
+        val lockedMaxSheetHeightDp = remember(showHashSearchSheet) {
+            val topHeaderBottomDp = with(density) { topHeaderBottomPx.toDp() }
+            (screenHeightDp - topHeaderBottomDp).coerceAtLeast(320.dp)
+        }
+
+        HashSearchBottomSheet(
+            isSearching = uiState.isHashSearching,
+            result = uiState.hashSearchResult,
+            downloadStages = uiState.hashSearchDownloadStages,
+            maxSheetHeightDp = lockedMaxSheetHeightDp,
+            onSearch = viewModel::searchByHash,
+            onDownloadBt = viewModel::downloadHashBtTorrent,
+            onCopyMagnet = { magnet -> copyToClipboard("磁力链接", magnet) },
+            onDismiss = { showHashSearchSheet = false },
         )
     }
 
@@ -871,6 +901,7 @@ private fun BoardListDebugPane(
     onRefresh: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHashSearch: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
@@ -987,6 +1018,7 @@ private fun BoardListDebugPane(
             nextEnabled = !uiState.isLoadingBoard && (pageResult?.hasNextPage == true),
             onPrevPage = onPrevPage,
             onNextPage = onNextPage,
+            onOpenHashSearch = onOpenHashSearch,
             onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings,
         )
@@ -999,6 +1031,7 @@ private fun BottomPaginationAndSettingsBar(
     nextEnabled: Boolean,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHashSearch: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -1010,48 +1043,57 @@ private fun BottomPaginationAndSettingsBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedButton(
                     onClick = onPrevPage,
                     enabled = prevEnabled,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Text("上一页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    Text("上一页", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = onNextPage,
                     enabled = nextEnabled,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Text("下一页", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    Text("下一页", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
             }
 
             Spacer(modifier = Modifier.weight(1f))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedButton(
-                    onClick = onOpenHistory,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    onClick = onOpenHashSearch,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text("历史", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("番号", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onOpenHistory,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("历史", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = onOpenSettings,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
-                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text("设置", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("设置", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -1263,6 +1305,7 @@ private fun BoardSearchDebugPane(
     onSearch: () -> Unit,
     onPrevPage: () -> Unit,
     onNextPage: () -> Unit,
+    onOpenHashSearch: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onThreadClick: (ThreadSummary) -> Unit,
@@ -1423,12 +1466,13 @@ private fun BoardSearchDebugPane(
             }
         }
 
-        // 与列表页 100% 统一复用的底栏（上一页 / 下一页 / 历史 / 设置）
+        // 与列表页 100% 统一复用的底栏（上一页 / 下一页 / 番号 / 历史 / 设置）
         BottomPaginationAndSettingsBar(
             prevEnabled = !uiState.isSearching && (result?.currentPage ?: 1) > 1,
             nextEnabled = !uiState.isSearching && (result?.hasNextPage == true),
             onPrevPage = onPrevPage,
             onNextPage = onNextPage,
+            onOpenHashSearch = onOpenHashSearch,
             onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings,
         )

@@ -318,16 +318,8 @@ class SearchParser(
         return target.takeIf { it.contains("search.php", ignoreCase = true) }
     }
 
-    private fun isRefreshTooFastNotice(notice: String?): Boolean {
-        if (notice.isNullOrBlank()) return false
-        val lower = notice.lowercase()
-        return lower.contains("reflesh too fast") ||
-            lower.contains("refresh too fast") ||
-            notice.contains("刷新不要快於") ||
-            notice.contains("刷新不要快于") ||
-            notice.contains("搜索時間間隔") ||
-            notice.contains("搜索时间间隔")
-    }
+    private fun isRefreshTooFastNotice(notice: String?): Boolean =
+        HtmlParseUtils.isRefreshTooFastNotice(notice)
 
     private fun extractNextPageUrl(doc: Document, currentPage: Int): String? {
         val pagesContainer = doc.selectFirst("div.pages, td.pages, .pages") ?: return null
@@ -424,91 +416,8 @@ class SearchParser(
      * 深入解析 PHPWind 提示框真实正文（跳过纯标题“草榴社區 提示信息”与返回按钮文案），
      * 确保返回站点拒绝或无结果的完整中文原话。
      */
-    internal fun extractSiteNotice(doc: Document): String {
-        val cleanupButtonRegex = Regex(
-            pattern = """(?:\[\s*)?(?:點擊這裏返回|点击这里返回|返回上一[頁页]|返回首[頁页]|如果您的瀏覽器沒有自動跳轉|如果您的浏览器没有自动跳转)[^\n]*""",
-        )
-
-        // 1. 优先定位表格中“提示信息”标题行的下一行正文单元格
-        val tables = doc.select("table")
-        for (table in tables) {
-            val rows = table.select("> tbody > tr, > tr")
-            val headerIdx = rows.indexOfFirst { tr ->
-                val txt = tr.text().trim()
-                txt.length <= 40 && (txt.contains("提示信息") || txt.contains("提示訊息"))
-            }
-            if (headerIdx >= 0) {
-                val messageParts = rows.drop(headerIdx + 1)
-                    .map { tr ->
-                        val clone = tr.clone()
-                        clone.select("script, style, input, button").remove()
-                        clone.text()
-                            .replace(cleanupButtonRegex, "")
-                            .replace(Regex("\\s+"), " ")
-                            .trim()
-                    }
-                    .filter { isMeaningfulNoticeText(it) }
-
-                if (messageParts.isNotEmpty()) {
-                    return messageParts.joinToString("\n").take(360)
-                }
-            }
-        }
-
-        // 2. 兼容 PHPWind 常见提示框单元格：tr.f_one td / div.f_one / td.f_one
-        val noticeCells = doc.select("tr.f_one td, div.f_one, td.f_one, center")
-        for (cell in noticeCells) {
-            val clone = cell.clone()
-            clone.select("script, style, input, button").remove()
-            val cleaned = clone.text()
-                .replace(cleanupButtonRegex, "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (isMeaningfulNoticeText(cleaned) && cleaned.length <= 360) {
-                return cleaned
-            }
-        }
-
-        // 3. 兜底从正文抓取包含核心提示词的完整句子
-        val bodyText = doc.body()?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
-        val keywords = listOf(
-            "沒有登錄", "没有登录", "尚未登錄", "尚未登录",
-            "搜索時間間隔", "搜索时间间隔", "沒有找到相關內容", "没有找到相关内容",
-            "權限", "权限", "登錄", "登录", "關鍵字", "关键字",
-        )
-        for (kw in keywords) {
-            val idx = bodyText.indexOf(kw)
-            if (idx >= 0) {
-                val start = (idx - 30).coerceAtLeast(0)
-                val end = (idx + 140).coerceAtMost(bodyText.length)
-                val excerpt = bodyText.substring(start, end)
-                    .replace(cleanupButtonRegex, "")
-                    .trim()
-                if (isMeaningfulNoticeText(excerpt)) {
-                    return excerpt
-                }
-            }
-        }
-
-        return "未检索到匹配帖子（可展开下方原始诊断信息查看站点返回 HTML）"
-    }
-
-    private fun isMeaningfulNoticeText(text: String): Boolean {
-        if (text.length < 4) return false
-        val stripped = text.replace(Regex("""[\s\[\]【】()（）:：\-—]"""), "")
-        val pureHeaders = setOf(
-            "提示信息",
-            "提示訊息",
-            "草榴社區提示信息",
-            "草榴社区提示信息",
-            "返回上一頁",
-            "返回上一页",
-            "返回首頁",
-            "返回首页",
-        )
-        if (stripped in pureHeaders) return false
-        return true
-    }
+    internal fun extractSiteNotice(doc: Document): String =
+        HtmlParseUtils.extractPhpWindSiteNotice(doc)
 
     companion object {
         private const val SEARCH_COOLDOWN_RETRY_MS = 2200L

@@ -14,6 +14,7 @@ import com.tt66yy.reader.data.network.T66yAuthClient
 import com.tt66yy.reader.data.network.T66yHttpClient
 import com.tt66yy.reader.data.network.WebViewMirrorFallback
 import com.tt66yy.reader.data.parser.BoardParser
+import com.tt66yy.reader.data.parser.HashSearchParser
 import com.tt66yy.reader.data.parser.MirrorDiscoveryParser
 import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
@@ -117,6 +118,10 @@ class AppContainer(context: Context) {
         SearchParser(httpClient = httpClient)
     }
 
+    val hashSearchParser: HashSearchParser by lazy {
+        HashSearchParser(httpClient = httpClient)
+    }
+
     val previewPrefetchManager: PreviewPrefetchManager by lazy {
         PreviewPrefetchManager(
             previewCacheDao = database.previewCacheDao(),
@@ -163,6 +168,7 @@ class AppContainer(context: Context) {
             boardParser = boardParser,
             threadDetailParser = threadDetailParser,
             searchParser = searchParser,
+            hashSearchParser = hashSearchParser,
             previewPrefetchManager = previewPrefetchManager,
             thumbnailStore = thumbnailStore,
             historyDao = database.historyDao(),

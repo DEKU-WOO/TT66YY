@@ -23,6 +23,7 @@ import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
+import com.tt66yy.reader.data.model.HashSearchResult
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
 import com.tt66yy.reader.data.model.NetworkDiagnostics
 import com.tt66yy.reader.data.model.SearchResult
@@ -47,6 +48,7 @@ import com.tt66yy.reader.data.network.LoginVerifyResult
 import com.tt66yy.reader.data.network.T66yAuthClient
 import com.tt66yy.reader.data.network.T66yHttpClient
 import com.tt66yy.reader.data.parser.BoardParser
+import com.tt66yy.reader.data.parser.HashSearchParser
 import com.tt66yy.reader.data.parser.MirrorDiscoveryParser
 import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
@@ -84,6 +86,7 @@ class T66yRepository(
     private val boardParser: BoardParser,
     private val threadDetailParser: ThreadDetailParser,
     private val searchParser: SearchParser,
+    private val hashSearchParser: HashSearchParser,
     private val previewPrefetchManager: PreviewPrefetchManager,
     val thumbnailStore: ThumbnailStore,
     private val historyDao: HistoryDao,
@@ -353,6 +356,52 @@ class T66yRepository(
             sid = sid,
             nextPageUrl = nextPageUrl,
         )
+    }
+
+    /**
+     * 静默预热 `search.php?action=hash` 表单元数据（已按 activeBaseUrl 缓存则零网络开销）。
+     */
+    suspend fun warmupHashSearchForm() {
+        if (hashSearchParser.getCachedSchemaForCurrentBase() != null) return
+        withSearchThrottle {
+            if (hashSearchParser.getCachedSchemaForCurrentBase() == null) {
+                hashSearchParser.fetchAndCacheFormSchema()
+            }
+        }
+    }
+
+    /**
+     * 番号搜索（`search.php?action=hash`）：
+     * - 若当前域名尚未缓存表单元数据，先走全局 `search.php` 节流锁探测一次；
+     * - 若探测页已返回站点限制提示（如未登录/频次警告），直接透传不再盲发提交；
+     * - 否则再走全局节流锁提交搜索请求并解析结果。
+     */
+    suspend fun searchByHash(keyword: String): HashSearchResult {
+        val trimmed = keyword.trim()
+        if (trimmed.isBlank()) {
+            return HashSearchResult(items = emptyList(), siteNotice = "请输入番号关键词")
+        }
+        if (hashSearchParser.getCachedSchemaForCurrentBase() == null) {
+            val formFetch = withSearchThrottle {
+                if (hashSearchParser.getCachedSchemaForCurrentBase() == null) {
+                    hashSearchParser.fetchAndCacheFormSchema()
+                } else {
+                    HashSearchParser.FormSchemaFetchResult(
+                        schema = hashSearchParser.getCachedSchemaForCurrentBase(),
+                    )
+                }
+            }
+            if (formFetch.schema == null) {
+                return HashSearchResult(
+                    items = emptyList(),
+                    siteNotice = formFetch.siteNotice ?: "无法加载番号搜索表单",
+                    diagnostic = formFetch.diagnostic,
+                )
+            }
+        }
+        return withSearchThrottle {
+            hashSearchParser.submitHashSearch(trimmed)
+        }
     }
 
     /**

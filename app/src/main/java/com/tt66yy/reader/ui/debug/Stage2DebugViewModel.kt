@@ -19,6 +19,8 @@ import com.tt66yy.reader.data.model.BtResourceItem
 import com.tt66yy.reader.data.model.DetailMode
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.DomainState
+import com.tt66yy.reader.data.model.HashSearchItem
+import com.tt66yy.reader.data.model.HashSearchResult
 import com.tt66yy.reader.data.model.MirrorDiscoveryResult
 import com.tt66yy.reader.data.model.ReaderChunk
 import com.tt66yy.reader.data.model.SearchResult
@@ -27,6 +29,7 @@ import com.tt66yy.reader.data.model.ThreadPreview
 import com.tt66yy.reader.data.model.ThreadSummary
 import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.network.NetworkClientFactory
+import com.tt66yy.reader.data.parser.HtmlParseUtils
 import com.tt66yy.reader.data.parser.ThreadDetailParser
 import com.tt66yy.reader.data.repository.T66yRepository
 import kotlinx.coroutines.CancellationException
@@ -101,6 +104,10 @@ data class Stage2DebugUiState(
     val searchKeyword: String = "",
     val isSearching: Boolean = false,
     val searchResult: SearchResult? = null,
+    // 番号搜索弹窗状态
+    val isHashSearching: Boolean = false,
+    val hashSearchResult: HashSearchResult? = null,
+    val hashSearchDownloadStages: Map<String, BtDownloadStage> = emptyMap(),
     // 详情调试页状态
     val activeDetailThread: ThreadSummary? = null,
     val isActiveDetailBookmarked: Boolean = false,
@@ -156,6 +163,7 @@ class Stage2DebugViewModel(
     private var loadMoreJob: Job? = null
     private var authorSearchJob: Job? = null
     private var authorPreviewObserveJob: Job? = null
+    private var hashSearchJob: Job? = null
     private var inFlightAuthorKey: String? = null
 
     init {
@@ -978,6 +986,100 @@ class Stage2DebugViewModel(
             _uiState.update { state ->
                 state.copy(
                     btDownloadStages = state.btDownloadStages - item.hash,
+                    statusBanner = result.message,
+                )
+            }
+        }
+    }
+
+    // ==================== 番号搜索弹窗 ====================
+
+    fun resetHashSearchState() {
+        hashSearchJob?.cancel()
+        hashSearchJob = null
+        _uiState.update {
+            it.copy(
+                isHashSearching = false,
+                hashSearchResult = null,
+            )
+        }
+    }
+
+    fun warmupHashSearchForm() {
+        viewModelScope.launch {
+            runCatching { repository.warmupHashSearchForm() }
+        }
+    }
+
+    fun searchByHash(keyword: String) {
+        val trimmed = keyword.trim()
+        if (trimmed.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    hashSearchResult = HashSearchResult(
+                        items = emptyList(),
+                        siteNotice = "请输入番号关键词",
+                    ),
+                )
+            }
+            return
+        }
+        if (_uiState.value.isHashSearching || hashSearchJob?.isActive == true) return
+
+        hashSearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(isHashSearching = true) }
+            try {
+                val result = repository.searchByHash(trimmed)
+                _uiState.update {
+                    it.copy(
+                        isHashSearching = false,
+                        hashSearchResult = result,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isHashSearching = false,
+                        hashSearchResult = HashSearchResult(
+                            items = emptyList(),
+                            siteNotice = "番号搜索失败：${e.message ?: "未知错误"}",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadHashBtTorrent(item: HashSearchItem) {
+        val currentStage = _uiState.value.hashSearchDownloadStages[item.uniqueKey] ?: BtDownloadStage.IDLE
+        if (currentStage != BtDownloadStage.IDLE) return
+
+        val safeTorrentFileName = HtmlParseUtils.buildSafeTorrentFileName(
+            rawName = item.title,
+            fallbackTitle = item.title,
+            index = 0,
+        )
+        val btItem = BtResourceItem(
+            hash = item.hash,
+            rmdownUrl = item.rmdownUrl,
+            torrentFileName = item.title,
+            safeTorrentFileName = safeTorrentFileName,
+            offlineMagnet = item.magnetUrl.ifBlank { null },
+        )
+
+        viewModelScope.launch {
+            val result = repository.downloadBtTorrent(btItem) { stage ->
+                _uiState.update { state ->
+                    state.copy(
+                        hashSearchDownloadStages = state.hashSearchDownloadStages + (item.uniqueKey to stage),
+                    )
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    hashSearchDownloadStages = state.hashSearchDownloadStages - item.uniqueKey,
                     statusBanner = result.message,
                 )
             }
