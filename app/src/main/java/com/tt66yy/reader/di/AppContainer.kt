@@ -20,6 +20,7 @@ import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
 import com.tt66yy.reader.data.repository.PreviewPrefetchManager
 import com.tt66yy.reader.data.repository.T66yRepository
+import com.tt66yy.reader.data.update.AppUpdateManager
 import com.tt66yy.reader.data.webdav.WebDavClient
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -160,6 +161,10 @@ class AppContainer(context: Context) {
         )
     }
 
+    val appUpdateManager: AppUpdateManager by lazy {
+        AppUpdateManager()
+    }
+
     val repository: T66yRepository by lazy {
         T66yRepository(
             domainManager = domainManager,
@@ -180,6 +185,7 @@ class AppContainer(context: Context) {
             imageSaver = imageSaver,
             settingsPreferences = settingsPreferences,
             cacheMaintenanceManager = cacheMaintenanceManager,
+            appUpdateManager = appUpdateManager,
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.tt66yy.reader.data.repository
 
+import android.content.Context
 import android.os.SystemClock
 import com.tt66yy.reader.data.local.AuthSessionState
 import com.tt66yy.reader.data.local.CacheCleanSummary
@@ -52,6 +53,13 @@ import com.tt66yy.reader.data.parser.HashSearchParser
 import com.tt66yy.reader.data.parser.MirrorDiscoveryParser
 import com.tt66yy.reader.data.parser.SearchParser
 import com.tt66yy.reader.data.parser.ThreadDetailParser
+import com.tt66yy.reader.data.update.AppUpdateManager
+import com.tt66yy.reader.data.update.DownloadProgress
+import com.tt66yy.reader.data.update.InstallLaunchResult
+import com.tt66yy.reader.data.update.ReleaseInfo
+import com.tt66yy.reader.data.update.UpdateCheckResult
+import com.tt66yy.reader.data.update.UpdateConfig
+import com.tt66yy.reader.data.update.UpdateMirrorOption
 import com.tt66yy.reader.data.webdav.WebDavClient
 import com.tt66yy.reader.data.webdav.WebDavTestResult
 import kotlinx.coroutines.CoroutineScope
@@ -98,6 +106,7 @@ class T66yRepository(
     private val imageSaver: ImageSaver,
     private val settingsPreferences: SettingsPreferences,
     private val cacheMaintenanceManager: CacheMaintenanceManager,
+    private val appUpdateManager: AppUpdateManager,
 ) {
     private data class CachedBoardPage(
         val result: BoardPageResult,
@@ -125,6 +134,7 @@ class T66yRepository(
     val authSessionFlow: Flow<AuthSessionState> = settingsPreferences.authSessionFlow
     val webDavConfigFlow: Flow<WebDavConfig> = settingsPreferences.webDavConfigFlow
     val cachePolicyFlow: Flow<CachePolicyConfig> = settingsPreferences.cachePolicyFlow
+    val updateConfigFlow: Flow<UpdateConfig> = settingsPreferences.updateConfigFlow
 
     init {
         httpClient.onFailoverTriggered = {
@@ -744,6 +754,48 @@ class T66yRepository(
         clearTextSessionCache()
         return cacheMaintenanceManager.clearAllCaches()
     }
+
+    // ==================== 自动更新与镜像源配置 ====================
+
+    suspend fun getUpdateConfig(): UpdateConfig = settingsPreferences.getUpdateConfig()
+
+    suspend fun setAutoCheckUpdate(enabled: Boolean) {
+        settingsPreferences.setAutoCheckUpdate(enabled)
+    }
+
+    suspend fun setUseMirror(enabled: Boolean) {
+        settingsPreferences.setUseMirror(enabled)
+    }
+
+    suspend fun setSelectedMirror(option: UpdateMirrorOption) {
+        settingsPreferences.setSelectedMirror(option)
+    }
+
+    suspend fun setCustomMirrorPrefix(prefix: String) {
+        settingsPreferences.setCustomMirrorPrefix(prefix)
+    }
+
+    suspend fun checkLatestUpdate(): Result<UpdateCheckResult> {
+        val config = settingsPreferences.getUpdateConfig()
+        return appUpdateManager.checkLatestRelease(config)
+    }
+
+    suspend fun downloadUpdateApk(
+        context: Context,
+        release: ReleaseInfo,
+        onProgress: (DownloadProgress) -> Unit,
+    ): Result<java.io.File> {
+        val config = settingsPreferences.getUpdateConfig()
+        return appUpdateManager.downloadApk(
+            context = context,
+            release = release,
+            config = config,
+            onProgress = onProgress,
+        )
+    }
+
+    fun launchUpdateInstaller(context: Context, apkFile: java.io.File): InstallLaunchResult =
+        appUpdateManager.launchApkInstaller(context, apkFile)
 
     private fun buildBoardCacheKey(baseUrl: String, fid: Int, page: Int): String =
         "${baseUrl.trimEnd('/').lowercase()}|$fid|$page"

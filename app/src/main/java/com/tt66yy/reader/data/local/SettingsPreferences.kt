@@ -3,10 +3,13 @@ package com.tt66yy.reader.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.tt66yy.reader.data.update.UpdateConfig
+import com.tt66yy.reader.data.update.UpdateMirrorOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -80,6 +83,10 @@ class SettingsPreferences(
         val WEBDAV_FOLDER = stringPreferencesKey("webdav_folder")
         val CACHE_RETENTION_DAYS = intPreferencesKey("cache_retention_days")
         val IMAGE_CACHE_MAX_MB = intPreferencesKey("image_cache_max_mb")
+        val UPDATE_AUTO_CHECK = booleanPreferencesKey("update_auto_check")
+        val UPDATE_USE_MIRROR = booleanPreferencesKey("update_use_mirror")
+        val UPDATE_SELECTED_MIRROR_ID = stringPreferencesKey("update_selected_mirror_id")
+        val UPDATE_CUSTOM_MIRROR_PREFIX = stringPreferencesKey("update_custom_mirror_prefix")
     }
 
     val webDavConfigFlow: Flow<WebDavConfig> = context.settingsDataStore.data.map { prefs ->
@@ -96,6 +103,15 @@ class SettingsPreferences(
         CachePolicyConfig(
             retentionDays = prefs[Keys.CACHE_RETENTION_DAYS] ?: CachePolicyConfig.DEFAULT_RETENTION_DAYS,
             imageCacheMaxMb = prefs[Keys.IMAGE_CACHE_MAX_MB] ?: CachePolicyConfig.DEFAULT_IMAGE_CACHE_MAX_MB,
+        )
+    }
+
+    val updateConfigFlow: Flow<UpdateConfig> = context.settingsDataStore.data.map { prefs ->
+        UpdateConfig(
+            autoCheckUpdate = prefs[Keys.UPDATE_AUTO_CHECK] ?: true,
+            useMirror = prefs[Keys.UPDATE_USE_MIRROR] ?: true,
+            selectedMirror = UpdateMirrorOption.fromId(prefs[Keys.UPDATE_SELECTED_MIRROR_ID]),
+            customMirrorPrefix = prefs[Keys.UPDATE_CUSTOM_MIRROR_PREFIX].orEmpty(),
         )
     }
 
@@ -164,6 +180,32 @@ class SettingsPreferences(
         context.settingsDataStore.edit { prefs ->
             prefs.remove(Keys.AUTH_COOKIES_JSON)
             prefs.remove(Keys.AUTH_USERNAME)
+        }
+    }
+
+    suspend fun getUpdateConfig(): UpdateConfig = updateConfigFlow.first()
+
+    suspend fun setAutoCheckUpdate(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.UPDATE_AUTO_CHECK] = enabled
+        }
+    }
+
+    suspend fun setUseMirror(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.UPDATE_USE_MIRROR] = enabled
+        }
+    }
+
+    suspend fun setSelectedMirror(option: UpdateMirrorOption) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.UPDATE_SELECTED_MIRROR_ID] = option.id
+        }
+    }
+
+    suspend fun setCustomMirrorPrefix(prefix: String) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.UPDATE_CUSTOM_MIRROR_PREFIX] = prefix.trim()
         }
     }
 

@@ -32,10 +32,16 @@ import com.tt66yy.reader.data.network.NetworkClientFactory
 import com.tt66yy.reader.data.parser.HtmlParseUtils
 import com.tt66yy.reader.data.parser.ThreadDetailParser
 import com.tt66yy.reader.data.repository.T66yRepository
+import com.tt66yy.reader.data.update.DownloadProgress
+import com.tt66yy.reader.data.update.InstallLaunchResult
+import com.tt66yy.reader.data.update.ReleaseInfo
+import com.tt66yy.reader.data.update.UpdateConfig
+import com.tt66yy.reader.data.update.UpdateMirrorOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,6 +81,12 @@ data class SettingsSheetUiState(
     val logSnapshot: LogDisplaySnapshot = LogDisplaySnapshot(),
     val isExportingLogs: Boolean = false,
     val logFeedback: String? = null,
+    // 第五段：自动更新
+    val updateConfig: UpdateConfig = UpdateConfig(),
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadProgress: DownloadProgress? = null,
+    val updateFeedback: String? = null,
 )
 
 data class Stage2DebugUiState(
@@ -137,6 +149,8 @@ data class Stage2DebugUiState(
     val authorSearchHasMore: Boolean = false,
     // 设置弹窗状态
     val settingsSheet: SettingsSheetUiState = SettingsSheetUiState(),
+    // 发现新版本确认弹窗状态
+    val pendingUpdateRelease: ReleaseInfo? = null,
     // 轻量提示消息
     val statusBanner: String? = null,
 )
@@ -211,6 +225,24 @@ class Stage2DebugViewModel(
             }
         }
         viewModelScope.launch {
+            repository.updateConfigFlow.collect { updateCfg ->
+                _uiState.update { state ->
+                    state.copy(settingsSheet = state.settingsSheet.copy(updateConfig = updateCfg))
+                }
+            }
+        }
+        viewModelScope.launch {
+            delay(4000L)
+            val cfg = runCatching { repository.getUpdateConfig() }.getOrNull() ?: return@launch
+            if (!cfg.autoCheckUpdate) return@launch
+            val res = repository.checkLatestUpdate()
+            res.onSuccess { checkResult ->
+                if (checkResult.hasNewVersion) {
+                    _uiState.update { it.copy(pendingUpdateRelease = checkResult.latestRelease) }
+                }
+            }
+        }
+        viewModelScope.launch {
             AppLogger.logRevision.collect {
                 val snapshot = withContext(Dispatchers.IO) { AppLogger.getLogDisplaySnapshot() }
                 _uiState.update { state ->
@@ -251,6 +283,147 @@ class Stage2DebugViewModel(
                 }
         }
         loadBoardPage(board = BoardType.LITERATURE, page = 1, forceRefresh = false)
+    }
+
+    // ==================== 自动更新（第 5 段 + 冷启动静默检查） ====================
+
+    fun checkForUpdatesManual() {
+        if (_uiState.value.settingsSheet.isCheckingUpdate ||
+            _uiState.value.settingsSheet.isDownloadingUpdate
+        ) {
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settingsSheet = it.settingsSheet.copy(
+                        isCheckingUpdate = true,
+                        updateFeedback = null,
+                    ),
+                )
+            }
+            val result = repository.checkLatestUpdate()
+            result.onSuccess { checkResult ->
+                _uiState.update { state ->
+                    if (checkResult.hasNewVersion) {
+                        state.copy(
+                            pendingUpdateRelease = checkResult.latestRelease,
+                            settingsSheet = state.settingsSheet.copy(
+                                isCheckingUpdate = false,
+                                updateFeedback = "发现新版本 ${checkResult.latestRelease.tagName}",
+                            ),
+                        )
+                    } else {
+                        state.copy(
+                            statusBanner = "当前已是最新版本 (${checkResult.latestRelease.tagName})",
+                            settingsSheet = state.settingsSheet.copy(
+                                isCheckingUpdate = false,
+                                updateFeedback = "已是最新版本（${checkResult.checkedVia}）",
+                            ),
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val msg = "检查更新失败：${err.message ?: "请稍后重试"}"
+                _uiState.update { state ->
+                    state.copy(
+                        statusBanner = msg,
+                        settingsSheet = state.settingsSheet.copy(
+                            isCheckingUpdate = false,
+                            updateFeedback = msg,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissPendingUpdate() {
+        _uiState.update { it.copy(pendingUpdateRelease = null) }
+    }
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setAutoCheckUpdate(enabled)
+        }
+    }
+
+    fun setUseMirror(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setUseMirror(enabled)
+        }
+    }
+
+    fun setSelectedMirror(option: UpdateMirrorOption) {
+        viewModelScope.launch {
+            repository.setSelectedMirror(option)
+        }
+    }
+
+    fun setCustomMirrorPrefix(prefix: String) {
+        viewModelScope.launch {
+            repository.setCustomMirrorPrefix(prefix)
+        }
+    }
+
+    fun startDownloadAndInstallUpdate(context: Context, release: ReleaseInfo) {
+        if (_uiState.value.settingsSheet.isDownloadingUpdate) return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    pendingUpdateRelease = null,
+                    settingsSheet = it.settingsSheet.copy(
+                        isDownloadingUpdate = true,
+                        updateDownloadProgress = null,
+                        updateFeedback = "正在连接更新通道…",
+                    ),
+                )
+            }
+            val downloadResult = repository.downloadUpdateApk(
+                context = appContext,
+                release = release,
+                onProgress = { progress ->
+                    _uiState.update { state ->
+                        state.copy(
+                            settingsSheet = state.settingsSheet.copy(
+                                updateDownloadProgress = progress,
+                            ),
+                        )
+                    }
+                },
+            )
+            downloadResult.onSuccess { apkFile ->
+                val installRes = repository.launchUpdateInstaller(appContext, apkFile)
+                val bannerMsg = when (installRes) {
+                    InstallLaunchResult.Launched -> "已下载完成，正在拉起系统安装器"
+                    InstallLaunchResult.PermissionRequired -> "请先授予「安装未知应用」权限后再重试安装"
+                    is InstallLaunchResult.Failed -> "无法拉起系统安装器：${installRes.reason}"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        statusBanner = bannerMsg,
+                        settingsSheet = state.settingsSheet.copy(
+                            isDownloadingUpdate = false,
+                            updateDownloadProgress = null,
+                            updateFeedback = bannerMsg,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "更新下载失败：${err.message ?: "请检查网络或切换镜像源"}"
+                _uiState.update { state ->
+                    state.copy(
+                        statusBanner = msg,
+                        settingsSheet = state.settingsSheet.copy(
+                            isDownloadingUpdate = false,
+                            updateDownloadProgress = null,
+                            updateFeedback = msg,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun selectDomain(baseUrl: String) {
