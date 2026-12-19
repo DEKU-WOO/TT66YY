@@ -1,5 +1,7 @@
 package com.tt66yy.reader.ui.debug
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -43,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,8 +59,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,8 +96,11 @@ fun HashSearchBottomSheet(
     var keyword by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
+    val hostView = LocalView.current
+    val hostContext = LocalContext.current
+    val hostFocusManager = LocalFocusManager.current
+    val hostKeyboardController = LocalSoftwareKeyboardController.current
+    var sheetDismissKeyboard by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val bottomOverscrollBlocker = remember(listState) {
         object : NestedScrollConnection {
@@ -118,31 +126,76 @@ fun HashSearchBottomSheet(
         }
     }
 
-    LaunchedEffect(Unit) {
-        withFrameNanos {}
-        delay(100L)
-        focusRequester.requestFocus()
-        keyboardController?.show()
-    }
-
-    val triggerSearch = {
-        val trimmed = keyword.trim()
-        if (trimmed.isNotBlank() && !isSearching) {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
-            onSearch(trimmed)
-        }
-    }
-
     FloatingModalBottomSheet(
         onDismissRequest = {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            val dismissAction = sheetDismissKeyboard
+            if (dismissAction != null) {
+                dismissAction()
+            } else {
+                hostFocusManager.clearFocus(force = true)
+                hostKeyboardController?.hide()
+                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                hostView.windowToken?.let { token ->
+                    imm?.hideSoftInputFromWindow(token, 0)
+                }
+            }
             onDismiss()
         },
         maxSheetHeightDp = maxSheetHeightDp,
         overscrollBlocker = bottomOverscrollBlocker,
     ) {
+        // 必须在 FloatingModalBottomSheet 的 Dialog Window 作用域内获取，避免误向宿主 Activity Window 发送收起/失焦指令
+        val view = LocalView.current
+        val context = LocalContext.current
+        val focusManager = LocalFocusManager.current
+        val keyboardController = LocalSoftwareKeyboardController.current
+
+        val dismissKeyboard: () -> Unit = remember(view, context, focusManager, keyboardController) {
+            {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                view.windowToken?.let { token ->
+                    imm?.hideSoftInputFromWindow(token, 0)
+                }
+            }
+        }
+        SideEffect {
+            sheetDismissKeyboard = dismissKeyboard
+        }
+
+        // 仅在首次打开且当前无结果、非加载态时自动聚焦弹出输入法，防止重组或动态增高时误抢焦
+        LaunchedEffect(Unit) {
+            if (!isSearching && result == null) {
+                withFrameNanos {}
+                delay(100L)
+                if (!isSearching && result == null) {
+                    focusRequester.requestFocus()
+                    keyboardController?.show()
+                }
+            }
+        }
+
+        // 结果返回或搜索状态从 true 切回 false 时兜底补调一次收起键盘，防止异步重组期间输入法被重新拉起
+        var wasSearching by remember { mutableStateOf(isSearching) }
+        LaunchedEffect(isSearching, result) {
+            val finishedSearching = wasSearching && !isSearching
+            wasSearching = isSearching
+            val hasResults = !isSearching && result != null && result.items.isNotEmpty()
+            if (finishedSearching || hasResults) {
+                withFrameNanos {}
+                dismissKeyboard()
+            }
+        }
+
+        val triggerSearch = {
+            val trimmed = keyword.trim()
+            if (trimmed.isNotBlank() && !isSearching) {
+                dismissKeyboard()
+                onSearch(trimmed)
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
