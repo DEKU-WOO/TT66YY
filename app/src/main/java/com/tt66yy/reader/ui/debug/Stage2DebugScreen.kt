@@ -12,14 +12,17 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -122,6 +125,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -148,6 +152,8 @@ import com.tt66yy.reader.data.network.BtDownloadStage
 import com.tt66yy.reader.data.repository.T66yRepository
 import com.tt66yy.reader.data.update.DownloadProgress
 import com.tt66yy.reader.ui.theme.ThemeMode
+import com.tt66yy.reader.ui.theme.resolveDarkTheme
+import kotlin.math.roundToInt
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
@@ -324,7 +330,6 @@ fun Stage2DebugScreen(
         }
     }
 
-    val activeSubMode = if (pagerState.currentPage == 1) DebugSubMode.BOARD_SEARCH else DebugSubMode.BOARD_LIST
     val openSettingsAction: () -> Unit = {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
@@ -384,10 +389,11 @@ fun Stage2DebugScreen(
                 },
             )
 
-            // 3. 模式切换（版块列表 ↔ 版内搜索，与 HorizontalPager 双向联动）
+            // 3. 共轨分段滑块胶囊（版块列表 ↔ 版内搜索，与 HorizontalPager 实时跟手联动）
+            val tabProgress = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 1f)
             SubModeBar(
-                selectedBoard = uiState.selectedBoard,
-                subMode = activeSubMode,
+                progress = tabProgress,
+                isDarkTheme = resolveDarkTheme(themeMode),
                 onSwitchSubMode = { mode ->
                     val targetPage = if (mode == DebugSubMode.BOARD_SEARCH) 1 else 0
                     if (targetPage == 0) {
@@ -866,8 +872,8 @@ private fun BoardSelectorRow(
 
 @Composable
 private fun SubModeBar(
-    selectedBoard: BoardType,
-    subMode: DebugSubMode,
+    progress: Float,
+    isDarkTheme: Boolean,
     onSwitchSubMode: (DebugSubMode) -> Unit,
 ) {
     Row(
@@ -875,46 +881,82 @@ private fun SubModeBar(
             .fillMaxWidth()
             .padding(start = 12.dp, end = 12.dp, top = 0.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.Start,
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            DebugSubMode.entries.forEach { mode ->
-                val selected = mode == subMode
-                Surface(
-                    shape = CircleShape,
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { onSwitchSubMode(mode) },
-                ) {
-                    Text(
-                        text = mode.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.onPrimary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
-                }
-            }
-        }
-
         Surface(
             shape = CircleShape,
-            color = MaterialTheme.colorScheme.secondaryContainer,
+            color = if (isDarkTheme) {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            } else {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+            },
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+            modifier = Modifier
+                .width(188.dp)
+                .height(34.dp),
         ) {
-            Text(
-                text = "模式: ${selectedBoard.detailMode.label}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(3.dp),
+            ) {
+                val tabWidth = maxWidth / 2
+                Surface(
+                    shape = CircleShape,
+                    color = if (isDarkTheme) {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLowest
+                    },
+                    shadowElevation = if (isDarkTheme) 0.dp else 1.5.dp,
+                    border = if (isDarkTheme) {
+                        BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                x = (tabWidth.toPx() * progress).roundToInt(),
+                                y = 0,
+                            )
+                        }
+                        .width(tabWidth)
+                        .fillMaxHeight(),
+                ) {}
+
+                Row(modifier = Modifier.fillMaxSize()) {
+                    DebugSubMode.entries.forEachIndexed { index, mode ->
+                        val selected = if (index == 0) progress < 0.5f else progress >= 0.5f
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { onSwitchSubMode(mode) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 13.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -974,7 +1016,7 @@ private fun BoardListDebugPane(
                     Column(modifier = Modifier.weight(1f)) {
                         val cacheTag = if (uiState.isBoardFromMemoryCache) " [内存秒开]" else ""
                         Text(
-                            text = "耗时 ${d.fetchDurationMs}+${d.parseDurationMs}ms$cacheTag | ${d.detectedCharset.ifBlank { "-" }}(${d.charsetSource}) | 跳过置顶 ${pageResult.skippedPinnedCount} 条 | 解析 ${pageResult.threads.size} 条 | 第 ${pageResult.currentPage}/${pageResult.totalPages} 页",
+                            text = "耗时 ${d.fetchDurationMs}+${d.parseDurationMs}ms$cacheTag | ${d.detectedCharset.ifBlank { "-" }}(${d.charsetSource}) | 跳过置顶 ${pageResult.skippedPinnedCount} 条 | 解析 ${pageResult.threads.size} 条 | 第 ${pageResult.currentPage}/${pageResult.totalPages} 页 | ${uiState.selectedBoard.detailMode.label}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
