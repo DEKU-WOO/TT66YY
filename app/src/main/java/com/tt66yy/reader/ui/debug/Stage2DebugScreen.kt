@@ -2225,14 +2225,18 @@ private fun BtResourceDebugCard(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
+                Button(
                     onClick = onDownloadBt,
                     enabled = !isBusy,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(32.dp),
                 ) {
                     if (isBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
                     } else {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
                     }
@@ -2240,7 +2244,7 @@ private fun BtResourceDebugCard(
                     Text(downloadStage.label, style = MaterialTheme.typography.labelSmall)
                 }
                 if (!item.offlineMagnet.isNullOrBlank()) {
-                    Button(
+                    OutlinedButton(
                         onClick = { onCopy("离线磁力链接", item.offlineMagnet) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(32.dp),

@@ -418,14 +418,18 @@ internal fun BtActionButtonsRow(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedButton(
+        Button(
             onClick = onDownloadBt,
             enabled = !isBusy,
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             modifier = Modifier.height(32.dp),
         ) {
             if (isBusy) {
-                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
             } else {
                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
             }
@@ -433,7 +437,7 @@ internal fun BtActionButtonsRow(
             Text(downloadStage.label, style = MaterialTheme.typography.labelSmall)
         }
         if (!magnetUrl.isNullOrBlank()) {
-            Button(
+            OutlinedButton(
                 onClick = onCopyMagnet,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.height(32.dp),
