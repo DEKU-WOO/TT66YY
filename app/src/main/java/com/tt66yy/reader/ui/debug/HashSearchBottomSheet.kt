@@ -201,11 +201,77 @@ fun HashSearchBottomSheet(
                 .fillMaxWidth()
                 .animateContentSize(animationSpec = tween(180)),
         ) {
-            // 顶部单行搜索栏（左胶囊输入框 + 右等高胶囊搜索按钮）
+            if (result != null) {
+                // 顶部结果统计栏（对齐 HistoryBottomSheet 顶部标题行风格）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (result.items.isNotEmpty()) {
+                            "搜索结果 (共 ${result.items.size} 个资源)"
+                        } else {
+                            "搜索结果 (0 个资源)"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+                // 中间结果列表区
+                if (result.items.isNotEmpty()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(result.items, key = { it.uniqueKey }) { item ->
+                            val stage = downloadStages[item.uniqueKey] ?: BtDownloadStage.IDLE
+                            HashSearchResultCard(
+                                item = item,
+                                downloadStage = stage,
+                                onDownloadBt = { onDownloadBt(item) },
+                                onCopyMagnet = {
+                                    if (item.magnetUrl.isNotBlank()) {
+                                        onCopyMagnet(item.magnetUrl)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = result.siteNotice?.takeIf { it.isNotBlank() } ?: "未找到相关资源",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+            }
+
+            // 底部固定单行搜索栏（左胶囊输入框 + 右等高胶囊搜索按钮，对齐 HistoryBottomSheet 底部固定栏边距）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -290,46 +356,6 @@ fun HashSearchBottomSheet(
                             softWrap = false,
                         )
                     }
-                }
-            }
-
-            if (result != null) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-
-                if (result.items.isNotEmpty()) {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(result.items, key = { it.uniqueKey }) { item ->
-                            val stage = downloadStages[item.uniqueKey] ?: BtDownloadStage.IDLE
-                            HashSearchResultCard(
-                                item = item,
-                                downloadStage = stage,
-                                onDownloadBt = { onDownloadBt(item) },
-                                onCopyMagnet = {
-                                    if (item.magnetUrl.isNotBlank()) {
-                                        onCopyMagnet(item.magnetUrl)
-                                    }
-                                },
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = result.siteNotice?.takeIf { it.isNotBlank() } ?: "未找到相关资源",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                    )
                 }
             }
         }
