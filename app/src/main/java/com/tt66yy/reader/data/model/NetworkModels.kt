@@ -39,6 +39,8 @@ data class DomainPingResult(
     val durationMs: Long,
     val detectedCharset: String,
     val errorMessage: String? = null,
+    /** 目标页是否为真实论坛页（用于识别并剔除非论坛发布页/跳转页） */
+    val isValidForumPage: Boolean = true,
 )
 
 /**
@@ -55,6 +57,8 @@ data class MirrorDiscoveryResult(
     val isUnchanged: Boolean = false,
     val errorMessage: String? = null,
     val diagnostics: NetworkDiagnostics? = null,
+    /** 本次抓取链路经过的发布页/中间跳转页 host（用于动态剔除本地脏数据） */
+    val encounteredPublishHosts: List<String> = emptyList(),
 )
 
 /**

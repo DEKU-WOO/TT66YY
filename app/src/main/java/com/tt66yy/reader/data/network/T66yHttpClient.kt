@@ -5,6 +5,7 @@ import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.model.DomainPingResult
 import com.tt66yy.reader.data.model.HtmlFetchResult
 import com.tt66yy.reader.data.model.NetworkDiagnostics
+import com.tt66yy.reader.data.parser.HtmlParseUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -148,18 +149,27 @@ class T66yHttpClient(
     }
 
     /**
-     * 测速与连通性探测：强制关闭自动故障转移，真实反映目标域名的状态码与延迟。
+     * 测速与连通性探测：强制关闭自动故障转移，真实反映目标域名的状态码、延迟与论坛页有效性。
      */
     suspend fun pingDomain(baseUrl: String): DomainPingResult {
         val targetUrl = buildUrl("index.php", baseUrl = baseUrl)
         val result = getHtml(targetUrl, allowFailover = false)
+        val isPublishRedirect = result.isSuccessful &&
+            result.html.isNotBlank() &&
+            HtmlParseUtils.isLikelyPublishOrRedirectHtml(result.html)
+        val reachable = result.isSuccessful && result.html.isNotBlank() && !isPublishRedirect
         return DomainPingResult(
             baseUrl = baseUrl.trimEnd('/'),
-            reachable = result.isSuccessful && result.html.isNotBlank(),
+            reachable = reachable,
             httpStatusCode = result.diagnostics.httpStatusCode,
             durationMs = result.diagnostics.fetchDurationMs,
             detectedCharset = result.diagnostics.detectedCharset,
-            errorMessage = result.diagnostics.errorMessage,
+            errorMessage = if (isPublishRedirect) {
+                "目标域名为非论坛发布页/跳转页"
+            } else {
+                result.diagnostics.errorMessage
+            },
+            isValidForumPage = !isPublishRedirect,
         )
     }
 
@@ -186,6 +196,10 @@ class T66yHttpClient(
             val switchedUrl = replaceBaseUrl(originalUrl, candidateBase) ?: continue
             val retryResult = executeGetOnce(htmlClient, switchedUrl, referer = "${candidateBase.trimEnd('/')}/")
             if (retryResult.isSuccessful && retryResult.html.isNotBlank()) {
+                if (HtmlParseUtils.isLikelyPublishOrRedirectHtml(retryResult.html)) {
+                    domainManager.recordPublishPageHostsAndPurge(listOf(candidateBase))
+                    continue
+                }
                 val persisted = domainManager.switchBaseUrl(candidateBase)
                 val notice = "原域名 $currentActiveBase $failedReason，已自动切换至可用镜像 $persisted"
                 return retryResult.copy(

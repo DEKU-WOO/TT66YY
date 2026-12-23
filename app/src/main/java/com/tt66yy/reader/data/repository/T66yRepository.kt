@@ -156,14 +156,27 @@ class T66yRepository(
         return added
     }
 
-    suspend fun pingCurrentDomain(): DomainPingResult =
-        httpClient.pingDomain(domainManager.currentBaseUrl)
+    suspend fun pingCurrentDomain(): DomainPingResult {
+        val res = httpClient.pingDomain(domainManager.currentBaseUrl)
+        if (!res.isValidForumPage &&
+            !res.baseUrl.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true)
+        ) {
+            val isCustom = domainManager.domainState.value.customDomains.any {
+                it.equals(res.baseUrl, ignoreCase = true)
+            }
+            if (!isCustom) {
+                domainManager.recordPublishPageHostsAndPurge(listOf(res.baseUrl))
+                boardPageCache.clear()
+            }
+        }
+        return res
+    }
 
     suspend fun pingDomain(baseUrl: String): DomainPingResult =
         httpClient.pingDomain(baseUrl)
 
     /**
-     * 执行两跳动态抓镜像 -> 覆盖替换旧池 -> 并发测速并自动切换至延迟最低的可用镜像。
+     * 执行三跳动态抓镜像 -> 动态剔除发布页/跳转页脏域名 -> 并发测速并自动切换至延迟最低的真实论坛镜像。
      */
     suspend fun discoverAndSaveMirrors(): MirrorDiscoveryResult {
         if (!mirrorRefreshMutex.tryLock()) {
@@ -176,14 +189,47 @@ class T66yRepository(
         }
         return try {
             val result = mirrorDiscoveryParser.discoverMirrors()
+            if (result.encounteredPublishHosts.isNotEmpty()) {
+                domainManager.recordPublishPageHostsAndPurge(result.encounteredPublishHosts)
+            }
             if (result.discoveredDomains.isNotEmpty()) {
-                val fastestMirror = pickFastestReachableMirror(result.discoveredDomains)
-                val targetActive = fastestMirror ?: result.discoveredDomains.first()
+                val pingResults = pingMirrorsConcurrently(result.discoveredDomains)
+                val invalidRedirectDomains = pingResults
+                    .filter { !it.isValidForumPage }
+                    .map { it.baseUrl }
+                if (invalidRedirectDomains.isNotEmpty()) {
+                    domainManager.recordPublishPageHostsAndPurge(invalidRedirectDomains)
+                }
+
+                val invalidSet = invalidRedirectDomains.map { it.lowercase() }.toSet()
+                val cleanMirrors = result.discoveredDomains.filterNot { it.lowercase() in invalidSet }
+                if (cleanMirrors.isEmpty()) {
+                    return result.copy(
+                        discoveredDomains = emptyList(),
+                        hopSummary = "镜像抓取失败：候选域名均为非论坛跳转页，已自动拦截剔除",
+                        errorMessage = "候选域名均为非论坛跳转页，未写入本地镜像池",
+                    )
+                }
+
+                val fastestMirror = pingResults
+                    .filter { it.reachable && it.isValidForumPage && it.baseUrl.lowercase() !in invalidSet }
+                    .minByOrNull { it.durationMs }
+                    ?.baseUrl
+                val targetActive = fastestMirror ?: cleanMirrors.first()
                 domainManager.replaceDiscoveredMirrors(
-                    mirrors = result.discoveredDomains,
+                    mirrors = cleanMirrors,
                     newActiveBaseUrl = targetActive,
                 )
                 boardPageCache.clear()
+                val updatedSummary = if (invalidRedirectDomains.isNotEmpty() && !result.hopSummary.isNullOrBlank()) {
+                    "${result.hopSummary}，已剔除 ${invalidRedirectDomains.size} 个非论坛跳转页"
+                } else {
+                    result.hopSummary
+                }
+                return result.copy(
+                    discoveredDomains = cleanMirrors,
+                    hopSummary = updatedSummary,
+                )
             }
             result
         } finally {
@@ -211,18 +257,13 @@ class T66yRepository(
         }
     }
 
-    private suspend fun pickFastestReachableMirror(mirrors: List<String>): String? = coroutineScope {
-        if (mirrors.isEmpty()) return@coroutineScope null
-        val results = mirrors.map { mirror ->
+    private suspend fun pingMirrorsConcurrently(mirrors: List<String>): List<DomainPingResult> = coroutineScope {
+        if (mirrors.isEmpty()) return@coroutineScope emptyList()
+        mirrors.map { mirror ->
             async(Dispatchers.IO) {
                 runCatching { httpClient.pingDomain(mirror) }.getOrNull()
             }
         }.awaitAll().filterNotNull()
-
-        results
-            .filter { it.reachable }
-            .minByOrNull { it.durationMs }
-            ?.baseUrl
     }
 
     // ==================== 版块列表与视口预取 ====================

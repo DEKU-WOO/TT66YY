@@ -18,6 +18,7 @@ data class WebViewRenderPayload(
     val outerHtml: String,
     val innerText: String,
     val anchorLines: List<String>,
+    val finalUrl: String = "",
 )
 
 /**
@@ -86,6 +87,10 @@ class WebViewMirrorFallback(
                     wv,
                     "(function(){ return document.documentElement ? document.documentElement.outerHTML : ''; })();",
                 )
+                val finalUrl = evaluateJsString(
+                    wv,
+                    "(function(){ return window.location ? window.location.href : ''; })();",
+                )
 
                 val anchorLines = anchorsRaw
                     .lines()
@@ -99,6 +104,7 @@ class WebViewMirrorFallback(
                         outerHtml = outerHtml,
                         innerText = innerText,
                         anchorLines = anchorLines,
+                        finalUrl = finalUrl.trim(),
                     )
                 }
             }

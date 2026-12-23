@@ -552,4 +552,65 @@ object HtmlParseUtils {
         )
         return stripped !in pureHeaders
     }
+
+    /**
+     * 判断 HTML 响应是否为真实草榴论坛页面（版块页/首页/帖子页）。
+     */
+    fun isLikelyForumHtml(html: String?): Boolean {
+        if (html.isNullOrBlank()) return false
+        if (html.contains("thread0806.php", ignoreCase = true)) return true
+        if (html.contains("htm_data/", ignoreCase = true)) return true
+        if (html.contains("read.php?tid=", ignoreCase = true)) return true
+        val hasForumName = html.contains("草榴社區") ||
+            html.contains("草榴社区") ||
+            html.contains("技術討論區") ||
+            html.contains("技术讨论区") ||
+            html.contains("成人文學交流區") ||
+            html.contains("成人文学交流区")
+        val hasPhpWindMarker = html.contains("fid=", ignoreCase = true) ||
+            html.contains("login.php", ignoreCase = true) ||
+            html.contains("search.php", ignoreCase = true) ||
+            html.contains("ajaxtable", ignoreCase = true) ||
+            html.contains("phpwind", ignoreCase = true)
+        return hasForumName && hasPhpWindMarker
+    }
+
+    /**
+     * 判断 HTML 响应是否为非论坛发布页/跳转引导页（用于过滤并剔除混入镜像池的脏域名）。
+     * 只要已具备真实论坛特征或 Cloudflare 质询页特征，均不误判为发布页/跳转页。
+     */
+    fun isLikelyPublishOrRedirectHtml(html: String?): Boolean {
+        if (html.isNullOrBlank()) return false
+        if (isLikelyForumHtml(html)) return false
+        val lower = html.lowercase()
+        if (lower.contains("cf-browser-verification") ||
+            lower.contains("challenge-platform") ||
+            lower.contains("just a moment")
+        ) {
+            return false
+        }
+
+        val publishKeywords = listOf(
+            "发布页", "發布頁", "發佈頁",
+            "最新地址", "最新网址", "最新網址",
+            "访问本站", "訪問本站",
+            "地址发布器", "地址發布器",
+            "及时更新收藏夹", "及時更新收藏夾",
+            "更新收藏夹", "更新收藏夾",
+            "永久域名",
+        )
+        if (publishKeywords.any { html.contains(it) }) {
+            return true
+        }
+
+        val hasRedirectTag = lower.contains("http-equiv=\"refresh\"") ||
+            lower.contains("http-equiv='refresh'") ||
+            lower.contains("window.location") ||
+            lower.contains("location.href") ||
+            lower.contains("location.replace")
+        if (hasRedirectTag && html.length < 4096) {
+            return true
+        }
+        return false
+    }
 }

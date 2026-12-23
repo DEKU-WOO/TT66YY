@@ -37,12 +37,16 @@ class DomainManager(
     private val _customUserAgent = MutableStateFlow("")
     val customUserAgent: StateFlow<String> = _customUserAgent.asStateFlow()
 
+    private val _knownPublishHosts = MutableStateFlow<Set<String>>(emptySet())
+    val knownPublishHosts: StateFlow<Set<String>> = _knownPublishHosts.asStateFlow()
+
     val effectiveUserAgent: String
         get() = _customUserAgent.value.trim().ifBlank { NetworkClientFactory.DESKTOP_CHROME_UA }
 
     init {
         scope.launch {
             domainPreferences.ensureMigrated()
+            _knownPublishHosts.value = domainPreferences.getKnownPublishHosts()
             val initial = domainPreferences.getCurrentState()
             _domainState.value = initial
             _customUserAgent.value = domainPreferences.getCustomUserAgent()
@@ -52,6 +56,11 @@ class DomainManager(
             launch {
                 domainPreferences.customUserAgentFlow.collect { ua ->
                     _customUserAgent.value = ua
+                }
+            }
+            launch {
+                domainPreferences.knownPublishHostsFlow.collect { hosts ->
+                    _knownPublishHosts.value = hosts
                 }
             }
             domainPreferences.domainStateFlow.collect { state ->
@@ -82,9 +91,18 @@ class DomainManager(
      */
     fun getFailoverCandidates(excludeBaseUrl: String): List<String> {
         val normalizedExclude = excludeBaseUrl.trimEnd('/').lowercase()
-        return _domainState.value.allAvailableDomains.filter {
-            it.trimEnd('/').lowercase() != normalizedExclude
+        val publishHosts = _knownPublishHosts.value
+        val customSet = _domainState.value.customDomains.map { it.lowercase() }.toSet()
+        return _domainState.value.allAvailableDomains.filter { candidate ->
+            val lower = candidate.trimEnd('/').lowercase()
+            if (lower == normalizedExclude) return@filter false
+            if (lower in customSet) return@filter true
+            !DomainPreferences.isHostMatchingSet(candidate, publishHosts)
         }
+    }
+
+    fun isKnownPublishHost(hostOrUrl: String): Boolean {
+        return DomainPreferences.isHostMatchingSet(hostOrUrl, _knownPublishHosts.value)
     }
 
     fun isKnownSiteHost(host: String): Boolean {
@@ -95,6 +113,16 @@ class DomainManager(
         }
     }
 
+    /**
+     * 动态记录发布页/跳转页域名，并立刻从本地 discoveredMirrors 与 activeBaseUrl 剔除这些非论坛脏域名。
+     */
+    suspend fun recordPublishPageHostsAndPurge(hostsOrUrls: Collection<String>) {
+        if (hostsOrUrls.isEmpty()) return
+        val updatedState = domainPreferences.recordPublishPageHostsAndPurge(hostsOrUrls)
+        _knownPublishHosts.value = domainPreferences.getKnownPublishHosts()
+        _domainState.value = updatedState
+    }
+
     suspend fun switchBaseUrl(rawUrl: String): String {
         val normalized = domainPreferences.setActiveBaseUrl(rawUrl)
         _domainState.value = _domainState.value.copy(activeBaseUrl = normalized)
@@ -102,16 +130,24 @@ class DomainManager(
     }
 
     /**
-     * 覆盖替换整个动态镜像池（自动淘汰过期旧镜像），返回是否与旧池不同。
+     * 覆盖替换整个动态镜像池（自动淘汰过期旧镜像与已知发布页/跳转页脏域名），返回是否与旧池不同。
      */
     suspend fun replaceDiscoveredMirrors(
         mirrors: List<String>,
         newActiveBaseUrl: String? = null,
     ): Boolean {
+        val publishHosts = _knownPublishHosts.value
         val normalized = mirrors
             .mapNotNull { DomainPreferences.normalizeBaseUrl(it) }
             .filterNot { it.equals(DomainState.PERMANENT_BASE_URL, ignoreCase = true) }
+            .filterNot { DomainPreferences.isLegacyDirtyDomain(it) }
+            .filterNot { DomainPreferences.isHostMatchingSet(it, publishHosts) }
             .distinct()
+        val safeActive = newActiveBaseUrl
+            ?.let { DomainPreferences.normalizeBaseUrl(it) }
+            ?.takeUnless { DomainPreferences.isLegacyDirtyDomain(it) }
+            ?.takeUnless { DomainPreferences.isHostMatchingSet(it, publishHosts) }
+            ?: normalized.firstOrNull()
         val oldSet = _domainState.value.discoveredMirrors.map { it.lowercase() }.toSet()
         val newSet = normalized.map { it.lowercase() }.toSet()
         val changed = oldSet != newSet
@@ -120,13 +156,12 @@ class DomainManager(
         domainPreferences.replaceDiscoveredMirrors(
             mirrors = normalized,
             refreshedAt = now,
-            newActiveBaseUrl = newActiveBaseUrl,
+            newActiveBaseUrl = safeActive,
         )
         _domainState.value = _domainState.value.copy(
             discoveredMirrors = normalized,
             lastMirrorRefreshAt = now,
-            activeBaseUrl = newActiveBaseUrl?.let { DomainPreferences.normalizeBaseUrl(it) }
-                ?: _domainState.value.activeBaseUrl,
+            activeBaseUrl = safeActive ?: _domainState.value.activeBaseUrl,
         )
         return changed
     }
