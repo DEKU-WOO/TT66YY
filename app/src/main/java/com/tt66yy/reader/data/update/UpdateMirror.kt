@@ -5,22 +5,20 @@ enum class UpdateMirrorOption(
     val label: String,
     val defaultPrefix: String,
 ) {
-    GHFAST("ghfast", "GHFast", "https://ghfast.top/"),
-    GH_PROXY("gh_proxy", "GH-Proxy", "https://gh-proxy.com/"),
-    GHPROXY_NET("ghproxy_net", "GHProxy-Net", "https://mirror.ghproxy.com/"),
+    CF_PROXY("cf_proxy", "CF 专属反代", "https://gh.52613484.xyz/"),
     CUSTOM("custom", "自定义源", ""),
     ;
 
     companion object {
         fun fromId(id: String?): UpdateMirrorOption =
-            entries.firstOrNull { it.id == id } ?: GHFAST
+            entries.firstOrNull { it.id == id } ?: CF_PROXY
     }
 }
 
 data class UpdateConfig(
     val autoCheckUpdate: Boolean = true,
     val useMirror: Boolean = true,
-    val selectedMirror: UpdateMirrorOption = UpdateMirrorOption.GHFAST,
+    val selectedMirror: UpdateMirrorOption = UpdateMirrorOption.CF_PROXY,
     val customMirrorPrefix: String = "",
 ) {
     fun effectiveMirrorPrefix(): String {

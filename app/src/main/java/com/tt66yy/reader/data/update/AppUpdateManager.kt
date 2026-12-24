@@ -76,21 +76,34 @@ class AppUpdateManager(
                 val candidates = buildMetadataCandidates(config)
                 var lastError: Throwable? = null
 
-                for ((label, urlType, url) in candidates) {
+                for (candidate in candidates) {
                     val attempt = runCatching {
-                        val req = Request.Builder()
-                            .url(url)
-                            .get()
-                            .header("Accept", "application/vnd.github+json")
-                            .header("User-Agent", UPDATER_USER_AGENT)
-                            .build()
-                        okHttpClient.newCall(req).execute().use { resp ->
-                            val body = resp.body.string()
-                            if (!resp.isSuccessful) {
-                                val snippet = body.replace(Regex("\\s+"), " ").trim().take(120)
-                                throw IOException("HTTP ${resp.code}${if (snippet.isNotBlank()) " ($snippet)" else ""}")
+                        when (candidate.mode) {
+                            CheckMode.API -> {
+                                val req = Request.Builder()
+                                    .url(candidate.url)
+                                    .get()
+                                    .header("Accept", "application/vnd.github+json")
+                                    .header("User-Agent", UPDATER_USER_AGENT)
+                                    .build()
+                                okHttpClient.newCall(req).execute().use { resp ->
+                                    val body = resp.body.string()
+                                    if (!resp.isSuccessful) {
+                                        val snippet = body.replace(Regex("\\s+"), " ").trim().take(120)
+                                        val rateLimitTag = if (resp.code == 403 || resp.code == 429) " [限流]" else ""
+                                        throw IOException("HTTP ${resp.code}$rateLimitTag${if (snippet.isNotBlank()) " ($snippet)" else ""}")
+                                    }
+                                    parseReleaseJson(body)
+                                }
                             }
-                            parseReleaseJson(body)
+
+                            CheckMode.WEB_REDIRECT -> {
+                                fetchReleaseViaWebRedirect(
+                                    label = candidate.label,
+                                    webUrl = candidate.url,
+                                    config = config,
+                                )
+                            }
                         }
                     }
 
@@ -105,43 +118,20 @@ class AppUpdateManager(
                         val costMs = SystemClock.elapsedRealtime() - startMs
                         AppLogger.i(
                             "Update",
-                            "检查更新完成 ($label [$urlType], ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
+                            "检查更新完成 (${candidate.label} [${candidate.urlType}], ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
                         )
                         return@runCatching UpdateCheckResult(
                             latestRelease = release,
                             hasNewVersion = hasNew,
-                            checkedVia = label,
+                            checkedVia = candidate.label,
                         )
                     } else {
                         lastError = attempt.exceptionOrNull()
-                        AppLogger.i("Update", "检查更新通道失败 ($label [$urlType]): ${lastError?.message}")
+                        AppLogger.i(
+                            "Update",
+                            "检查更新通道失败 (${candidate.label} [${candidate.urlType}]): ${lastError?.message}",
+                        )
                     }
-                }
-
-                // 所有 API 通道均失败时，走 GitHub 网页 releases/latest 重定向兜底
-                val webFallback = runCatching { fetchLatestReleaseViaWebRedirect(config) }
-                if (webFallback.isSuccess) {
-                    val (webLabel, release) = webFallback.getOrThrow()
-                    val hasNew = isRemoteNewer(
-                        remoteTag = release.tagName,
-                        apkFileName = release.apkFileName,
-                        currentVersionName = BuildConfig.VERSION_NAME,
-                        currentVersionCode = BuildConfig.VERSION_CODE,
-                    )
-                    val costMs = SystemClock.elapsedRealtime() - startMs
-                    AppLogger.i(
-                        "Update",
-                        "检查更新完成 ($webLabel [web-redirect], ${costMs}ms): 当前=${BuildConfig.BUILD_VERSION_LABEL}, 最新=${release.tagName}, 有更新=$hasNew",
-                    )
-                    return@runCatching UpdateCheckResult(
-                        latestRelease = release,
-                        hasNewVersion = hasNew,
-                        checkedVia = webLabel,
-                    )
-                } else {
-                    val webErr = webFallback.exceptionOrNull()
-                    AppLogger.i("Update", "检查更新网页兜底失败 [web-redirect]: ${webErr?.message}")
-                    lastError = webErr ?: lastError
                 }
 
                 throw lastError ?: IOException("无法获取最新版本信息，请稍后重试")
@@ -273,9 +263,15 @@ class AppUpdateManager(
         }
     }
 
+    private enum class CheckMode {
+        API,
+        WEB_REDIRECT,
+    }
+
     private data class MetadataCandidate(
         val label: String,
         val urlType: String,
+        val mode: CheckMode,
         val url: String,
     )
 
@@ -287,7 +283,14 @@ class AppUpdateManager(
                 list += MetadataCandidate(
                     label = "${config.selectedMirror.label} 镜像",
                     urlType = "mirror-api",
+                    mode = CheckMode.API,
                     url = "${selectedPrefix}$LATEST_RELEASE_API_URL",
+                )
+                list += MetadataCandidate(
+                    label = "${config.selectedMirror.label} 网页",
+                    urlType = "mirror-web-redirect",
+                    mode = CheckMode.WEB_REDIRECT,
+                    url = "${selectedPrefix}$LATEST_RELEASE_WEB_URL",
                 )
             }
             UpdateMirrorOption.entries
@@ -296,87 +299,76 @@ class AppUpdateManager(
                     list += MetadataCandidate(
                         label = "${fallback.label} (备用)",
                         urlType = "mirror-api",
+                        mode = CheckMode.API,
                         url = "${fallback.defaultPrefix}$LATEST_RELEASE_API_URL",
+                    )
+                    list += MetadataCandidate(
+                        label = "${fallback.label} 网页 (备用)",
+                        urlType = "mirror-web-redirect",
+                        mode = CheckMode.WEB_REDIRECT,
+                        url = "${fallback.defaultPrefix}$LATEST_RELEASE_WEB_URL",
                     )
                 }
         }
         list += MetadataCandidate(
             label = "GitHub 直连",
             urlType = "direct-api",
+            mode = CheckMode.API,
             url = LATEST_RELEASE_API_URL,
+        )
+        list += MetadataCandidate(
+            label = "GitHub 网页直连",
+            urlType = "direct-web-redirect",
+            mode = CheckMode.WEB_REDIRECT,
+            url = LATEST_RELEASE_WEB_URL,
         )
         return list
     }
 
-    private fun fetchLatestReleaseViaWebRedirect(config: UpdateConfig): Pair<String, ReleaseInfo> {
+    private fun fetchReleaseViaWebRedirect(
+        label: String,
+        webUrl: String,
+        config: UpdateConfig,
+    ): ReleaseInfo {
         val noRedirectClient = okHttpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
 
-        val webCandidates = buildList {
-            if (config.useMirror) {
-                val selectedPrefix = config.effectiveMirrorPrefix()
-                if (selectedPrefix.isNotBlank()) {
-                    add("${config.selectedMirror.label} 网页" to "${selectedPrefix}$LATEST_RELEASE_WEB_URL")
-                }
-                UpdateMirrorOption.entries
-                    .filter { it != UpdateMirrorOption.CUSTOM && it != config.selectedMirror }
-                    .forEach { fallback ->
-                        add("${fallback.label} 网页" to "${fallback.defaultPrefix}$LATEST_RELEASE_WEB_URL")
-                    }
-            }
-            add("GitHub 网页直连" to LATEST_RELEASE_WEB_URL)
-        }
+        val req = Request.Builder()
+            .url(webUrl)
+            .get()
+            .header("User-Agent", UPDATER_USER_AGENT)
+            .build()
 
-        var lastWebError: Throwable? = null
-        for ((label, webUrl) in webCandidates) {
-            val attempt = runCatching {
-                val req = Request.Builder()
-                    .url(webUrl)
-                    .get()
-                    .header("User-Agent", UPDATER_USER_AGENT)
-                    .build()
-
-                val tagName = noRedirectClient.newCall(req).execute().use { resp ->
-                    val location = resp.header("Location").orEmpty()
-                    val resolvedTarget = location.ifBlank { resp.request.url.toString() }
-                    val tagFromLocation = RELEASE_TAG_REGEX.find(resolvedTarget)?.groupValues?.getOrNull(1)
-                    if (!tagFromLocation.isNullOrBlank()) {
-                        tagFromLocation
-                    } else if (resp.code in 300..399) {
-                        throw IOException("HTTP ${resp.code} 重定向未指向 /releases/tag/ (Location=${location.ifBlank { "<empty>" }})")
-                    } else if (resp.isSuccessful) {
-                        val body = resp.body.string()
-                        RELEASE_TAG_REGEX.find(body)?.groupValues?.getOrNull(1)
-                            ?: throw IOException("网页未返回 /releases/tag/<tag> (HTTP ${resp.code})")
-                    } else {
-                        val snippet = resp.body.string().replace(Regex("\\s+"), " ").trim().take(120)
-                        throw IOException("HTTP ${resp.code}${if (snippet.isNotBlank()) " ($snippet)" else ""}")
-                    }
-                }
-
-                val (apkName, apkUrl) = resolveApkAssetFromExpandedPage(tagName, config)
-                label to ReleaseInfo(
-                    tagName = tagName,
-                    title = tagName,
-                    releaseNotes = "通过 $label 检测到新版本 $tagName。",
-                    publishedAt = "",
-                    apkFileName = apkName,
-                    apkDownloadUrl = apkUrl,
-                    apkSizeBytes = 0L,
-                )
-            }
-
-            if (attempt.isSuccess) {
-                return attempt.getOrThrow()
+        val tagName = noRedirectClient.newCall(req).execute().use { resp ->
+            val location = resp.header("Location").orEmpty()
+            val resolvedTarget = location.ifBlank { resp.request.url.toString() }
+            val tagFromLocation = RELEASE_TAG_REGEX.find(resolvedTarget)?.groupValues?.getOrNull(1)
+            if (!tagFromLocation.isNullOrBlank()) {
+                tagFromLocation
+            } else if (resp.code in 300..399) {
+                throw IOException("HTTP ${resp.code} 重定向未指向 /releases/tag/ (Location=${location.ifBlank { "<empty>" }})")
+            } else if (resp.isSuccessful) {
+                val body = resp.body.string()
+                RELEASE_TAG_REGEX.find(body)?.groupValues?.getOrNull(1)
+                    ?: throw IOException("网页未返回 /releases/tag/<tag> (HTTP ${resp.code})")
             } else {
-                lastWebError = attempt.exceptionOrNull()
-                AppLogger.i("Update", "网页重定向兜底失败 ($label [web-redirect]): ${lastWebError?.message}")
+                val snippet = resp.body.string().replace(Regex("\\s+"), " ").trim().take(120)
+                throw IOException("HTTP ${resp.code}${if (snippet.isNotBlank()) " ($snippet)" else ""}")
             }
         }
 
-        throw lastWebError ?: IOException("GitHub releases/latest 网页重定向解析失败")
+        val (apkName, apkUrl) = resolveApkAssetFromExpandedPage(tagName, config)
+        return ReleaseInfo(
+            tagName = tagName,
+            title = tagName,
+            releaseNotes = "通过 $label 检测到新版本 $tagName。",
+            publishedAt = "",
+            apkFileName = apkName,
+            apkDownloadUrl = apkUrl,
+            apkSizeBytes = 0L,
+        )
     }
 
     private fun resolveApkAssetFromExpandedPage(
@@ -390,6 +382,11 @@ class AppUpdateManager(
                 if (selectedPrefix.isNotBlank()) {
                     add("${selectedPrefix}$rawExpandedUrl")
                 }
+                UpdateMirrorOption.entries
+                    .filter { it != UpdateMirrorOption.CUSTOM && it != config.selectedMirror }
+                    .forEach { fallback ->
+                        add("${fallback.defaultPrefix}$rawExpandedUrl")
+                    }
             }
             add(rawExpandedUrl)
         }
