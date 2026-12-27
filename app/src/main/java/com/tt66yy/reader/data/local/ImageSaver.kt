@@ -16,7 +16,7 @@ import java.util.Locale
 
 /**
  * 看图阅读器单图保存器：
- * - 保存至系统相册 `Pictures/TT66YY/<安全帖名>/`；
+ * - 保存至 `Download/TT66YY/Images/`（Android 10+ 走 `MediaStore.Downloads`，Android 9 及以下走公开下载目录）；
  * - 零重复流量优先复用 Coil 3 磁盘缓存（`SingletonImageLoader.get(context).diskCache?.openSnapshot(imageUrl)`）；
  * - 仅在磁盘缓存未命中时才通过 `imageOkHttpClient`（自动带防盗链 Referer）下载保存。
  */
@@ -24,7 +24,7 @@ class ImageSaver(
     private val appContext: Context,
     private val imageOkHttpClient: OkHttpClient,
 ) {
-    private val unsafeFolderChars = Regex("""[/\\:*?"<>|\r\n\t\u0000-\u001F]""")
+    private val unsafeFileChars = Regex("""[/\\:*?"<>|\r\n\t\u0000-\u001F]""")
 
     suspend fun saveImageToGallery(
         imageUrl: String,
@@ -38,17 +38,23 @@ class ImageSaver(
             if (bytes.isEmpty()) error("图片内容为空")
 
             val (ext, mime) = detectExtensionAndMime(imageUrl, bytes)
-            val safeFolder = sanitizeFolderName(threadTitle)
-            val fileName = "img_${String.format(Locale.US, "%03d", imageIndex)}_${System.currentTimeMillis() % 10000}.$ext"
+            val safePrefix = sanitizeFilePrefix(threadTitle)
+            val seq = String.format(Locale.US, "%03d", imageIndex)
+            val suffix = System.currentTimeMillis() % 10000
+            val fileName = if (safePrefix.isNotEmpty()) {
+                "${safePrefix}_img_${seq}_${suffix}.$ext"
+            } else {
+                "img_${seq}_${suffix}.$ext"
+            }
 
-            val savedPath = writeToPictures(
-                safeFolder = safeFolder,
+            val savedPath = writeToDownloads(
                 fileName = fileName,
                 mimeType = mime,
                 bytes = bytes,
             )
-            val sourceTag = if (fromCache) "（复用缓存）" else "（网络下载）"
-            "已保存至 $savedPath $sourceTag"
+            val sourceTag = if (fromCache) "复用缓存" else "网络下载"
+            AppLogger.i("ImageSaver", "Saved image to $savedPath ($sourceTag)")
+            "已保存至 $IMAGES_RELATIVE_DIR"
         }
     }
 
@@ -74,59 +80,56 @@ class ImageSaver(
         }
     }
 
-    private fun writeToPictures(
-        safeFolder: String,
+    private fun writeToDownloads(
         fileName: String,
         mimeType: String,
         bytes: ByteArray,
     ): String {
-        val relativeDir = "Pictures/TT66YY/$safeFolder"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TT66YY/$safeFolder")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TT66YY/Images")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = appContext.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: error("无法创建相册条目")
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("无法创建下载条目")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     out.write(bytes)
                     out.flush()
-                } ?: error("无法打开相册输出流")
+                } ?: error("无法打开下载输出流")
                 values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             } catch (e: Exception) {
                 resolver.delete(uri, null, null)
                 throw e
             }
-            return "$relativeDir/$fileName"
+            return "$IMAGES_RELATIVE_DIR/$fileName"
         } else {
             @Suppress("DEPRECATION")
             val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "TT66YY/$safeFolder",
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "TT66YY/Images",
             )
             if (!dir.exists()) dir.mkdirs()
             val outFile = File(dir, fileName)
             outFile.writeBytes(bytes)
             MediaScannerConnection.scanFile(appContext, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
-            return "$relativeDir/$fileName"
+            return "$IMAGES_RELATIVE_DIR/$fileName"
         }
     }
 
-    private fun sanitizeFolderName(title: String): String {
-        val cleaned = title
-            .replace(unsafeFolderChars, "_")
+    private fun sanitizeFilePrefix(title: String): String {
+        return title
+            .replace(unsafeFileChars, "_")
             .replace(Regex("""\s+"""), " ")
             .replace(Regex("""_+"""), "_")
             .trim(' ', '_', '.')
-            .take(56)
+            .take(32)
             .trimEnd(' ', '_', '.')
-        return cleaned.ifBlank { "TT66YY_Images" }
     }
 
     private fun detectExtensionAndMime(url: String, bytes: ByteArray): Pair<String, String> {
@@ -153,5 +156,9 @@ class ImageSaver(
             lower.endsWith(".gif") -> "gif" to "image/gif"
             else -> "jpg" to "image/jpeg"
         }
+    }
+
+    companion object {
+        private const val IMAGES_RELATIVE_DIR = "Download/TT66YY/Images"
     }
 }

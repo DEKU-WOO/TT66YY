@@ -29,7 +29,7 @@
    - 保持当前极客全信息界面、梦幻紫深浅双色主题与现有桌面图标，**不规划阶段五跨设备同步与阶段六 UI 重绘**。
    - `data/network`：OkHttp 客户端、全动态两跳镜像引擎（OkHttp 快通道 + 离屏无头 WebView 兜底）、持久化登录 CookieJar、原生登录与 BT 三步穿透取种
    - `data/parser`：Jsoup HTML 解析器（版块列表、三模态帖子详情、图床链接、种子/磁力提取、两跳镜像解析）
-   - `data/local`：Room 预览缓存数据库、DataStore Preferences 配置持久化、1GB 留新清旧缓存维护与相册单图保存
+   - `data/local`：Room 预览缓存数据库、DataStore Preferences 配置持久化、1GB 留新清旧缓存维护与单图下载保存
    - `data/webdav`：飞牛 WebDAV 客户端（Basic Auth + PROPFIND/MKCOL/PUT）与归档上传逻辑
    - `ui/theme`：梦幻紫（Dreamy Purple）双色主题、色彩体系与字体排版
    - `ui/debug`：极客全信息主界面、三模态详情阅读器、红线限高三段式设置底部弹窗及 ViewModel / UiState
@@ -58,7 +58,7 @@
 
 - **默认永久锚点与全动态镜像**：仅保留唯一永久锚点 `https://t66y.com` 与官方公告帖入口，零硬编码临时镜像域名；抓新后覆盖替换旧池并测速切换最快镜像，冷启动超 12 小时或镜像池为空时静默刷新。
 - **缓存维护规范**：Coil 3 磁盘缓存目录为 `cacheDir/image_cache`，默认上限 `1 GB`（可选 `500M / 1G / 2G`），默认保留 `30 天`（可选 `7 / 30 / 90 天`）；冷启动 4 秒后后台静默执行“留新清旧”清理，超上限时按最旧修改时间回收至 `83%` 水位线。
-- **相册单图保存目录**：`Pictures/TT66YY/<安全帖名>/`
+- **单图保存目录**：`Download/TT66YY/Images/`
 - **本地种子归档目录**：`Download/TT66YY/YYYY-MM-DD/`
 - **飞牛 WebDAV 归档目录**：`/TT66YY/YYYY-MM-DD/`
 - **搜索规则**：强制锁定单版块搜索，且强制按发帖时间逆序排列（`orderway=postdate&asc=desc`）
