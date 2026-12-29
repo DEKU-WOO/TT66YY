@@ -135,6 +135,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.size.Precision
+import coil3.size.Scale
 import com.tt66yy.reader.BuildConfig
 import com.tt66yy.reader.data.local.AppLogger
 import com.tt66yy.reader.data.local.HistoryEntity
@@ -268,11 +269,16 @@ fun Stage2DebugScreen(
         pageCount = { 2 },
     )
 
-    // 版内搜索页拦截系统侧滑返回，平滑平移回同版块列表页（优先级高于根页面退出拦截）
+    // 版内搜索页分级返回保护：已有搜索结果/搜索中时先清空关键词并重置结果，再按一次才切回同版块列表页
     BackHandler(enabled = pagerState.currentPage == 1) {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        scope.launch { pagerState.animateScrollToPage(0) }
+        if (uiState.searchResult != null || uiState.isSearching) {
+            viewModel.clearSearchState()
+            toastState.show("已清空搜索结果，再按一次返回列表", DreamyToastIcon.INFO)
+        } else {
+            scope.launch { pagerState.animateScrollToPage(0) }
+        }
     }
 
     // 版块列表最顶层根状态：2 秒内二次返回退出 App，不干扰详情页/弹窗/搜索页返回逻辑
@@ -1315,8 +1321,10 @@ internal fun ThreadDebugCard(
  * 列表 4 图预览槽位：
  * 1. 优先同步读取内存 LruCache（0ms 零闪烁）；
  * 2. 未命中时异步读取 Room 独立缩略图表并回填内存缓存；
- * 3. 尚未生成本地缩略图时优雅回退 Coil AsyncImage（限制 256×256）兜底。
+ * 3. 尚未生成本地缩略图时优雅回退 Coil AsyncImage（限制长边上限 512px + Scale.FIT + Precision.INEXACT）兜底。
  */
+private const val LIST_THUMBNAIL_MAX_EDGE_PX = 512
+
 @Composable
 private fun LocalThumbnailSlot(
     tid: String,
@@ -1353,7 +1361,8 @@ private fun LocalThumbnailSlot(
         val fallbackRequest = remember(fallbackUrl) {
             ImageRequest.Builder(context)
                 .data(fallbackUrl)
-                .size(256, 256)
+                .size(LIST_THUMBNAIL_MAX_EDGE_PX, LIST_THUMBNAIL_MAX_EDGE_PX)
+                .scale(Scale.FIT)
                 .precision(Precision.INEXACT)
                 .build()
         }

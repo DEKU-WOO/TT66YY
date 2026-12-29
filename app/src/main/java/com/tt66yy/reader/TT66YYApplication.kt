@@ -32,6 +32,9 @@ class TT66YYApplication : Application(), SingletonImageLoader.Factory {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
+    private var activeImageLoader: ImageLoader? = null
+
     override fun onCreate() {
         super.onCreate()
         AppLogger.installCrashHandler(this)
@@ -49,6 +52,19 @@ class TT66YYApplication : Application(), SingletonImageLoader.Factory {
             delay(4_000L)
             runCatching {
                 appContainer.cacheMaintenanceManager.runRetentionAndCapMaintenance()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            val loader = activeImageLoader
+            appScope.launch {
+                runCatching {
+                    loader?.memoryCache?.clear()
+                }
             }
         }
     }
@@ -76,5 +92,6 @@ class TT66YYApplication : Application(), SingletonImageLoader.Factory {
             }
             .crossfade(true)
             .build()
+            .also { activeImageLoader = it }
     }
 }

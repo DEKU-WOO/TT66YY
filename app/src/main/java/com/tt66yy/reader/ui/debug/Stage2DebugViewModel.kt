@@ -173,6 +173,7 @@ class Stage2DebugViewModel(
     private var previewObserveJob: Job? = null
     private var thumbnailObserveJob: Job? = null
     private var boardLoadJob: Job? = null
+    private var searchJob: Job? = null
     private var detailLoadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var authorSearchJob: Job? = null
@@ -511,6 +512,8 @@ class Stage2DebugViewModel(
 
     fun selectBoard(board: BoardType) {
         AppLogger.i("Board", "Switch board -> ${board.shortTitle}(fid=${board.fid})")
+        searchJob?.cancel()
+        searchJob = null
         _uiState.update {
             it.copy(
                 selectedBoard = board,
@@ -633,10 +636,23 @@ class Stage2DebugViewModel(
         _uiState.update { it.copy(searchKeyword = keyword) }
     }
 
+    fun clearSearchState() {
+        searchJob?.cancel()
+        searchJob = null
+        _uiState.update {
+            it.copy(
+                searchKeyword = "",
+                searchResult = null,
+                isSearching = false,
+            )
+        }
+    }
+
     fun executeSearch(page: Int = 1) {
         val state = _uiState.value
         val sid = if (page > 1) state.searchResult?.searchSessionId else null
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearching = true, statusBanner = null) }
             val result = repository.searchInBoard(
                 fid = state.selectedBoard.fid,
@@ -1106,6 +1122,8 @@ class Stage2DebugViewModel(
             _uiState.value.boardPageResult == null
 
         if (needSwitchBoard) {
+            searchJob?.cancel()
+            searchJob = null
             _uiState.update {
                 it.copy(
                     selectedBoard = targetBoard,

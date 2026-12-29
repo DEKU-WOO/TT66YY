@@ -50,8 +50,14 @@ class T66yHttpClient(
         url: String,
         referer: String? = null,
         allowFailover: Boolean = true,
+        allowTransientRetry: Boolean = true,
     ): HtmlFetchResult = withContext(Dispatchers.IO) {
-        val initialResult = executeGetOnce(htmlClient, url, referer)
+        val initialResult = executeGetOnce(
+            client = htmlClient,
+            url = url,
+            referer = referer,
+            allowTransientRetry = allowTransientRetry,
+        )
         if (!allowFailover || !shouldFailover(initialResult)) {
             return@withContext initialResult
         }
@@ -153,7 +159,7 @@ class T66yHttpClient(
      */
     suspend fun pingDomain(baseUrl: String): DomainPingResult {
         val targetUrl = buildUrl("index.php", baseUrl = baseUrl)
-        val result = getHtml(targetUrl, allowFailover = false)
+        val result = getHtml(targetUrl, allowFailover = false, allowTransientRetry = false)
         val isPublishRedirect = result.isSuccessful &&
             result.html.isNotBlank() &&
             HtmlParseUtils.isLikelyPublishOrRedirectHtml(result.html)
@@ -260,11 +266,15 @@ class T66yHttpClient(
         client: OkHttpClient,
         url: String,
         referer: String?,
+        allowTransientRetry: Boolean = true,
     ): HtmlFetchResult {
         val startMs = SystemClock.elapsedRealtime()
         val requestBuilder = Request.Builder()
             .url(url)
             .get()
+        if (!allowTransientRetry) {
+            requestBuilder.tag(NoSafeRetryTag::class.java, NoSafeRetryTag)
+        }
         if (!referer.isNullOrBlank()) {
             requestBuilder.header("Referer", referer)
         }

@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Precision
+import coil3.size.Scale
 import com.tt66yy.reader.data.local.HistoryDateCount
 import com.tt66yy.reader.data.local.HistoryEntity
 import com.tt66yy.reader.data.model.BoardType
@@ -454,6 +455,7 @@ private fun HistoryItemCard(
                         ImageRequest.Builder(context)
                             .data(item.thumbnailUrl)
                             .size(192, 192)
+                            .scale(Scale.FIT)
                             .precision(Precision.INEXACT)
                             .build()
                     }
